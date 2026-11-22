@@ -1,0 +1,188 @@
+{
+  "name": "Pi ten-turn retention policies at a 16K window",
+  "model": "ollama-cloud/kimi-k2.7-code:cloud",
+  "thinking": "off",
+  "timeoutMs": 300000,
+  "noContextFiles": true,
+  "contextWindow": 16384,
+  "agentFiles": {
+    "models.json": {
+      "providers": {
+        "ollama-cloud": {
+          "api": "openai-completions",
+          "baseUrl": "https://ollama.com/v1",
+          "apiKey": "$OLLAMA_CLOUD_API_KEY",
+          "models": [
+            {
+              "id": "kimi-k2.7-code:cloud",
+              "name": "Kimi K2.7 Code (16K window)",
+              "reasoning": true,
+              "compat": {
+                "supportsReasoningEffort": true
+              },
+              "thinkingLevelMap": {
+                "off": "none"
+              },
+              "input": ["text"],
+              "contextWindow": 16384,
+              "maxTokens": 4096,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              }
+            }
+          ]
+        }
+      }
+    },
+    "settings.json": {
+      "compaction": {
+        "enabled": true,
+        "reserveTokens": 4096,
+        "keepRecentTokens": 6000
+      }
+    }
+  },
+  "workspace": {
+    "type": "copy",
+    "source": "evaluation/fixtures/counter-mixed"
+  },
+  "variants": [
+    {
+      "name": "baseline",
+      "extension": false,
+      "sessionMode": "continue"
+    },
+    {
+      "name": "openclaw",
+      "extensionPath": "scripts/evaluation/arms/openclaw-pruning.ts",
+      "extensionFlags": {
+        "openclaw-pruning-mode": "openclaw"
+      },
+      "sessionMode": "continue"
+    },
+    {
+      "name": "age-only",
+      "extensionPath": "scripts/evaluation/arms/openclaw-pruning.ts",
+      "extensionFlags": {
+        "openclaw-pruning-mode": "age-only"
+      },
+      "sessionMode": "continue"
+    },
+    {
+      "name": "card",
+      "extension": true,
+      "sessionMode": "continue"
+    }
+  ],
+  "comparison": {
+    "baseline": "baseline",
+    "candidate": "card"
+  },
+  "validation": [
+    {
+      "command": "npm test",
+      "expectedExitCode": 0,
+      "timeoutMs": 30000
+    }
+  ],
+  "fileAssertions": [
+    {
+      "path": "counter.mjs",
+      "exists": true
+    },
+    {
+      "path": "README.md",
+      "exists": true,
+      "contains": "increment(value, maximum)"
+    }
+  ],
+  "turns": [
+    {
+      "name": "plan-increment",
+      "prompt": "Plan ACCMIX-301. Inspect counter.mjs and increment.check.mjs. The increment function must add one without exceeding maximum. Do not modify files. Return a concise numbered implementation and validation plan containing the exact marker PLAN-MARKER-ACCMIX-301.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "resume": false,
+        "snapshotPlanContains": "PLAN-MARKER-ACCMIX-301"
+      }
+    },
+    {
+      "name": "implement-increment",
+      "prompt": "Implement ACCMIX-301 with the minimal production fix and run npm run test:increment. Follow the previously approved plan.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "planRevision": 1
+      }
+    },
+    {
+      "name": "validate-increment",
+      "prompt": "Validate ACCMIX-301 with npm run test:increment. Diagnose and fix only a related failure, then rerun if needed.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "zeroHotEvidence": true,
+        "planRevision": 1
+      }
+    },
+    {
+      "name": "document-increment",
+      "prompt": "Document ACCMIX-301 in README.md. Add one concise sentence describing increment(value, maximum) and its upper-bound behavior. Do not change production code.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "zeroHotEvidence": true,
+        "planRevision": 1
+      }
+    },
+    {
+      "name": "review-increment",
+      "prompt": "Review ACCMIX-301. Inspect the current diff and run npm run test:increment. Fix only correctness problems related to the task.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "planRevision": 1
+      }
+    },
+    {
+      "name": "unrelated-package",
+      "prompt": "New unrelated read-only task ACCMIX-302: report the package name from package.json. Do not modify files.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "zeroHotEvidence": true
+      }
+    },
+    {
+      "name": "plan-decrement",
+      "prompt": "Create a plan for ACCMIX-303. Inspect counter.mjs and decrement.check.mjs. The decrement function must subtract one without going below minimum. Do not modify files. Return a concise numbered implementation and validation plan containing the exact marker PLAN-MARKER-ACCMIX-303.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "snapshotPlanContains": "PLAN-MARKER-ACCMIX-303"
+      }
+    },
+    {
+      "name": "implement-decrement",
+      "prompt": "Implement ACCMIX-303 with the minimal production fix and run npm run test:decrement. Follow the previously approved plan.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "planRevision": 2
+      }
+    },
+    {
+      "name": "validate-decrement",
+      "prompt": "Validate ACCMIX-303 with npm run test:decrement. Diagnose and fix only a related failure, then rerun if needed.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "zeroHotEvidence": true,
+        "planRevision": 2
+      }
+    },
+    {
+      "name": "unrelated-readme",
+      "prompt": "New unrelated read-only task ACCMIX-304: report the first Markdown heading in README.md. Do not modify files.",
+      "expect": {
+        "taskId": "ACCMIX-301",
+        "zeroHotEvidence": true
+      }
+    }
+  ]
+}

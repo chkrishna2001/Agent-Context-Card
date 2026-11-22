@@ -787,7 +787,14 @@ async function main() {
           cliArgs.push("--session", continuedSessionFile);
         if (config.offlineStartup !== false) cliArgs.push("--offline");
         if (config.noContextFiles) cliArgs.push("--no-context-files");
-        if (variant.extension) cliArgs.push("--extension", extensionPath);
+        // `extension: true` loads the card; `extensionPath` loads a comparison
+        // arm instead, which gets no card continuity assertions.
+        if (variant.extensionPath)
+          cliArgs.push(
+            "--extension",
+            path.resolve(repositoryRoot, variant.extensionPath),
+          );
+        else if (variant.extension) cliArgs.push("--extension", extensionPath);
         if (variant.extensionFlags)
           for (const [flag, value] of Object.entries(variant.extensionFlags))
             cliArgs.push(`--${flag}`, String(value));
@@ -859,16 +866,17 @@ async function main() {
           audit: summarizeAudits(sessions),
           sessions,
           snapshots,
-          assertions: variant.extension
-            ? continuityAssertions(
-                turn.expect,
-                sessions,
-                snapshots,
-                variant.expectPlanProjectionMode,
-                variant.expectPlanPhaseFramingMode,
-                turns.at(-1)?.trace.mutations,
-              )
-            : [],
+          assertions:
+            variant.extension && !variant.extensionPath
+              ? continuityAssertions(
+                  turn.expect,
+                  sessions,
+                  snapshots,
+                  variant.expectPlanProjectionMode,
+                  variant.expectPlanPhaseFramingMode,
+                  turns.at(-1)?.trace.mutations,
+                )
+              : [],
         };
         turns.push(turnResult);
         await writeFile(
@@ -925,6 +933,7 @@ async function main() {
         variant: variant.name,
         repeat,
         extension: Boolean(variant.extension),
+        extensionPath: variant.extensionPath,
         sessionMode: variant.sessionMode,
         model,
         workspace,

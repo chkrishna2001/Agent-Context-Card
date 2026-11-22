@@ -547,6 +547,32 @@ describe("evaluation metrics", () => {
   });
 });
 
+describe("retention policy comparison config", () => {
+  const read = (name: string) =>
+    JSON.parse(
+      readFileSync(
+        path.join(import.meta.dir, "..", "evaluation", "configs", name),
+        "utf8",
+      ),
+    );
+
+  test("runs the mixed gate's turns under four policies at one declared window", () => {
+    const config = read("pi-ten-turn-retention-policies.json");
+    const mixed = read("pi-ten-turn-mixed.json");
+    expect(config.turns).toEqual(mixed.turns);
+    expect(config.validation).toEqual(mixed.validation);
+    expect(config.fileAssertions).toEqual(mixed.fileAssertions);
+    expect(config.variants.map((variant: any) => variant.name)).toEqual([
+      "baseline",
+      "openclaw",
+      "age-only",
+      "card",
+    ]);
+    expect(checkContextWindowConfig(config, config.model)).toBe(16_384);
+    expect(JSON.stringify(config.agentFiles)).not.toMatch(/apiKey":"(?!\$)/);
+  });
+});
+
 describe("small context window config", () => {
   const model = "local/qwen";
   const config = (contextWindow: number, reserveTokens?: number) => ({
