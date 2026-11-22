@@ -16,6 +16,8 @@ import {
   aggregateTurns,
   analyzeSession,
   analyzeTrace,
+  checkContextWindowConfig,
+  serverContextSize,
   zeroHotEvidenceAssertion,
   percentChange,
   summarizeAudits,
@@ -535,6 +537,24 @@ function formatDistribution(value, suffix = "") {
   return `${format(value.median)} (${format(value.min)} to ${format(value.max)})`;
 }
 
+async function verifyServerContext(check, contextWindow) {
+  if (!check) return undefined;
+  if (contextWindow === undefined)
+    throw new Error("serverContextCheck requires contextWindow");
+  const url = `${check.url.replace(/\/$/, "")}/props`;
+  const response = await fetch(url);
+  if (!response.ok)
+    throw new Error(
+      `Server context check failed: ${url} -> ${response.status}`,
+    );
+  const actual = serverContextSize(await response.json());
+  if (actual !== contextWindow)
+    throw new Error(
+      `Server context ${String(actual)} at ${url} does not match contextWindow ${contextWindow}`,
+    );
+  return { url, nCtx: actual, checkedAt: new Date().toISOString() };
+}
+
 function markdownReport(report) {
   const lines = [
     `# ${report.name}`,
@@ -549,6 +569,27 @@ function markdownReport(report) {
     lines.push(
       `| ${run.name} | ${run.correct === undefined ? "ungraded" : run.correct ? "yes" : "no"} | ${metric.providerRequests} | ${metric.usage.providerInput} | ${metric.usage.output} | ${metric.usage.cacheRead} | ${metric.usage.cacheWrite} | $${metric.usage.cost.total.toFixed(6)} | ${metric.toolCalls} | ${metric.toolErrors} | ${metric.providerErrors} | ${metric.duplicateToolCalls} | ${metric.sameStateDuplicateToolCalls} | ${(metric.durationMs / 1000).toFixed(2)}s |`,
     );
+  }
+  if (report.contextWindow !== undefined) {
+    lines.push(
+      "",
+      "## Context window",
+      "",
+      `Configured window: ${report.contextWindow} tokens. Server check: ${report.serverContext ? `n_ctx ${report.serverContext.nCtx} at ${report.serverContext.url}` : "not performed"}.`,
+      "",
+      "| Variant | Max request input | Compactions | By reason | Failed compactions | Requests >= 90% of window |",
+      "| --- | ---: | ---: | --- | ---: | ---: |",
+    );
+    for (const run of report.runs) {
+      const metric = run.aggregate;
+      const reasons =
+        Object.entries(metric.compactionReasons ?? {})
+          .map(([reason, count]) => `${reason} ${count}`)
+          .join(", ") || "—";
+      lines.push(
+        `| ${run.name} | ${metric.maxRequestProviderInput} | ${metric.compactions} | ${reasons} | ${metric.compactionFailures} | ${metric.nearWindowRequests} |`,
+      );
+    }
   }
   lines.push("", "## Per-turn metrics", "");
   for (const run of report.runs) {
@@ -645,6 +686,11 @@ async function main() {
     throw new Error(`Unsupported thinking level: ${String(thinking)}`);
   if (!Array.isArray(config.turns) || config.turns.length === 0)
     throw new Error("Config must contain at least one turn");
+  const contextWindow = checkContextWindowConfig(config, model);
+  const serverContext = await verifyServerContext(
+    config.serverContextCheck,
+    contextWindow,
+  );
 
   const stamp = new Date()
     .toISOString()
@@ -695,13 +741,20 @@ async function main() {
       );
       const workspace = path.join(variantRoot, "w");
       const sessionDirectory = path.join(variantRoot, "s");
-      const agentDirectory = config.isolateAgentDirectory
-        ? path.join(variantRoot, "a")
-        : undefined;
+      const agentDirectory =
+        config.isolateAgentDirectory || config.agentFiles
+          ? path.join(variantRoot, "a")
+          : undefined;
       const traceDirectory = path.join(variantRoot, "t");
       await mkdir(traceDirectory, { recursive: true });
       await mkdir(sessionDirectory, { recursive: true });
       if (agentDirectory) await mkdir(agentDirectory, { recursive: true });
+      for (const [file, content] of Object.entries(config.agentFiles ?? {}))
+        await writeFile(
+          path.join(agentDirectory, file),
+          `${JSON.stringify(content, null, 2)}
+`,
+        );
       await prepareWorkspace(config.workspace, workspace);
       const before = await workspaceSnapshot(workspace);
       const turns = [];
@@ -800,7 +853,9 @@ async function main() {
             timedOut: result.timedOut,
             stderrBytes: Buffer.byteLength(result.stderr),
           },
-          trace: analyzeTrace(result.stdout, result.durationMs),
+          trace: analyzeTrace(result.stdout, result.durationMs, {
+            contextWindow,
+          }),
           audit: summarizeAudits(sessions),
           sessions,
           snapshots,
@@ -948,6 +1003,8 @@ async function main() {
     configPath,
     model,
     thinking,
+    contextWindow,
+    serverContext,
     outputRoot,
     benchmark: config.benchmark,
     runs,

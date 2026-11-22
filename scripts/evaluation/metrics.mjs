@@ -112,7 +112,13 @@ export function zeroHotEvidenceAssertion(hotEvidence, previousMutations) {
   };
 }
 
-export function analyzeTrace(text, durationMs = 0) {
+// A request whose provider input reaches this share of the configured context
+// window may have been truncated silently: Ollama, for one, drops the oldest
+// tokens instead of returning an overflow error, and Pi cannot detect that.
+export const NEAR_WINDOW_SHARE = 0.9;
+
+export function analyzeTrace(text, durationMs = 0, options = {}) {
+  const contextWindow = number(options.contextWindow);
   const { records, errors } = parseJsonLines(text);
   const usage = emptyUsage();
   const requests = [];
@@ -128,6 +134,8 @@ export function analyzeTrace(text, durationMs = 0) {
   let toolErrors = 0;
   let providerErrors = 0;
   let compactions = 0;
+  const compactionReasons = {};
+  let compactionFailures = 0;
   let retries = 0;
   let turns = 0;
   let globalMutationVersion = 0;
@@ -135,7 +143,16 @@ export function analyzeTrace(text, durationMs = 0) {
 
   for (const event of records) {
     if (event.type === "turn_start") turns++;
-    if (event.type === "compaction_start") compactions++;
+    if (event.type === "compaction_start") {
+      compactions++;
+      const reason = event.reason ?? "unknown";
+      compactionReasons[reason] = (compactionReasons[reason] ?? 0) + 1;
+    }
+    if (
+      event.type === "compaction_end" &&
+      (event.aborted || event.errorMessage || !event.result)
+    )
+      compactionFailures++;
     if (event.type === "auto_retry_start") retries++;
     if (event.type === "tool_execution_start") {
       toolCalls++;
@@ -211,6 +228,15 @@ export function analyzeTrace(text, durationMs = 0) {
     tools,
     stopReasons,
     compactions,
+    compactionReasons,
+    compactionFailures,
+    nearWindowRequests:
+      contextWindow > 0
+        ? requests.filter(
+            (request) =>
+              request.usage.providerInput >= contextWindow * NEAR_WINDOW_SHARE,
+          ).length
+        : 0,
     retries,
     assistantChars,
     toolResultChars,
@@ -271,6 +297,9 @@ export function aggregateTurns(turns) {
     tools,
     stopReasons,
     compactions: 0,
+    compactionReasons: {},
+    compactionFailures: 0,
+    nearWindowRequests: 0,
     retries: 0,
     assistantChars: 0,
     toolResultChars: 0,
@@ -297,6 +326,8 @@ export function aggregateTurns(turns) {
       "duplicateToolCalls",
       "sameStateDuplicateToolCalls",
       "compactions",
+      "compactionFailures",
+      "nearWindowRequests",
       "retries",
       "assistantChars",
       "toolResultChars",
@@ -307,6 +338,9 @@ export function aggregateTurns(turns) {
       tools[name] = (tools[name] ?? 0) + count;
     for (const [name, count] of Object.entries(metric.stopReasons))
       stopReasons[name] = (stopReasons[name] ?? 0) + count;
+    for (const [name, count] of Object.entries(metric.compactionReasons ?? {}))
+      aggregate.compactionReasons[name] =
+        (aggregate.compactionReasons[name] ?? 0) + count;
   }
   return aggregate;
 }
@@ -485,4 +519,42 @@ export function summarizeRepeatedRuns(
     pairedChanges[name] = distribution(changes);
   }
   return { variants, comparison, pairedChanges };
+}
+
+// Small-context runs need three settings to agree: the window Pi believes the
+// model has (models.json, which drives its compaction threshold), Pi's
+// compaction reserve (settings.json; its 16,384-token default exceeds an 8K
+// window and would compact on every request), and the window the inference
+// server actually allocated. A mismatch silently changes the treatment, so
+// refuse to run rather than report it.
+export function checkContextWindowConfig(config, model) {
+  const contextWindow = config.contextWindow;
+  if (contextWindow === undefined) return undefined;
+  if (!Number.isInteger(contextWindow) || contextWindow < 1)
+    throw new Error("contextWindow must be a positive integer");
+  const slash = model.indexOf("/");
+  const providerName = model.slice(0, slash);
+  const modelId = model.slice(slash + 1);
+  const declared = config.agentFiles?.["models.json"]?.providers?.[
+    providerName
+  ]?.models?.find((entry) => entry.id === modelId)?.contextWindow;
+  if (declared !== contextWindow)
+    throw new Error(
+      `contextWindow ${contextWindow} requires agentFiles models.json to declare ${model} with the same contextWindow (found ${String(declared)})`,
+    );
+  const reserve =
+    config.agentFiles?.["settings.json"]?.compaction?.reserveTokens ?? 16384;
+  if (reserve >= contextWindow)
+    throw new Error(
+      `compaction reserveTokens ${reserve} must be below contextWindow ${contextWindow}; set it in agentFiles settings.json`,
+    );
+  return contextWindow;
+}
+
+// llama.cpp's server reports its per-slot context size at GET /props. Ollama
+// has no equivalent and may truncate silently, so it cannot pass this check.
+export function serverContextSize(props) {
+  const size =
+    props?.default_generation_settings?.n_ctx ?? props?.n_ctx ?? undefined;
+  return Number.isInteger(size) ? size : undefined;
 }

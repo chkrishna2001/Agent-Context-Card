@@ -10,7 +10,12 @@ export function zeroHotEvidenceAssertion(
   hotEvidence: unknown,
   previousMutations?: number,
 ): { name: string; pass: boolean; detail: string };
-export function analyzeTrace(text: string, durationMs?: number): any;
+export const NEAR_WINDOW_SHARE: number;
+export function analyzeTrace(
+  text: string,
+  durationMs?: number,
+  options?: { contextWindow?: number },
+): any;
 export function analyzeSession(text: string): any;
 export function analyzeSessionFiles(paths: string[]): Promise<any[]>;
 export function aggregateTurns(turns: any[]): any;
@@ -24,3 +29,8 @@ export function percentChange(
   baseline: number,
   candidate: number,
 ): number | undefined;
+export function checkContextWindowConfig(
+  config: any,
+  model: string,
+): number | undefined;
+export function serverContextSize(props: unknown): number | undefined;

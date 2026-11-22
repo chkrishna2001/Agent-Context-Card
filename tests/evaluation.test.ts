@@ -5,7 +5,9 @@ import {
   aggregateTurns,
   analyzeSession,
   analyzeTrace,
+  checkContextWindowConfig,
   parseJsonLines,
+  serverContextSize,
   percentChange,
   summarizeAudits,
   summarizeRepeatedRuns,
@@ -508,6 +510,80 @@ describe("evaluation metrics", () => {
     expect(trace.providerErrors).toBe(1);
     expect(trace.toolErrors).toBe(0);
     expect(aggregateTurns([{ trace }]).providerErrors).toBe(1);
+  });
+
+  test("splits compactions by reason and counts failures and near-window requests", () => {
+    const request = (input: number) => ({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", usage: { input } },
+    });
+    const trace = analyzeTrace(
+      lines([
+        { type: "compaction_start", reason: "threshold" },
+        { type: "compaction_end", reason: "threshold", result: {} },
+        { type: "compaction_start", reason: "overflow" },
+        {
+          type: "compaction_end",
+          reason: "overflow",
+          aborted: false,
+          errorMessage: "Context overflow recovery failed",
+        },
+        request(7_000),
+        request(7_400),
+        request(8_192),
+      ]),
+      0,
+      { contextWindow: 8_192 },
+    );
+    expect(trace.compactions).toBe(2);
+    expect(trace.compactionReasons).toEqual({ threshold: 1, overflow: 1 });
+    expect(trace.compactionFailures).toBe(1);
+    expect(trace.nearWindowRequests).toBe(2);
+    const aggregate = aggregateTurns([{ trace }, { trace }]);
+    expect(aggregate.compactionReasons).toEqual({ threshold: 2, overflow: 2 });
+    expect(aggregate.compactionFailures).toBe(2);
+    expect(aggregate.nearWindowRequests).toBe(4);
+    expect(analyzeTrace(lines([request(8_192)])).nearWindowRequests).toBe(0);
+  });
+});
+
+describe("small context window config", () => {
+  const model = "local/qwen";
+  const config = (contextWindow: number, reserveTokens?: number) => ({
+    contextWindow: 8_192,
+    agentFiles: {
+      "models.json": {
+        providers: { local: { models: [{ id: "qwen", contextWindow }] } },
+      },
+      ...(reserveTokens === undefined
+        ? {}
+        : { "settings.json": { compaction: { reserveTokens } } }),
+    },
+  });
+
+  test("accepts a window declared identically to Pi with a smaller reserve", () => {
+    expect(checkContextWindowConfig(config(8_192, 2_048), model)).toBe(8_192);
+    expect(checkContextWindowConfig({}, model)).toBeUndefined();
+  });
+
+  test("rejects a window Pi would not see", () => {
+    expect(() =>
+      checkContextWindowConfig(config(32_768, 2_048), model),
+    ).toThrow("same contextWindow");
+  });
+
+  test("rejects Pi's default reserve, which exceeds an 8K window", () => {
+    expect(() => checkContextWindowConfig(config(8_192), model)).toThrow(
+      "reserveTokens 16384",
+    );
+  });
+
+  test("reads llama.cpp's per-slot context size", () => {
+    expect(
+      serverContextSize({ default_generation_settings: { n_ctx: 8_192 } }),
+    ).toBe(8_192);
+    expect(serverContextSize({ n_ctx: 4_096 })).toBe(4_096);
+    expect(serverContextSize({})).toBeUndefined();
   });
 });
 

@@ -1,6 +1,6 @@
 # Project state
 
-Last updated 2026-10-13 by project wind-up.
+Last updated 2026-11-22 by small-window harness instrumentation.
 
 ## Purpose & shape
 
@@ -16,33 +16,40 @@ Full narrative: `AGENTS.md`, `docs/design-and-evaluation.md`.
 - Deterministic projection: evidence leases, discovery/duplicate retirement, execution facts, recent-turn window.
 - One session = one task anchor; `/card-new`, `/card-reset`.
 - A/B harness with wire-verified provider settings, SWE-bench pilot tooling, evidence ledger.
+- Harness small-window support: `contextWindow` + `agentFiles` (models.json/settings.json written into an isolated Pi agent dir), preflight that refuses mismatched window/reserve, optional llama.cpp `serverContextCheck` (`GET /props` n_ctx), compactions by reason, failed compactions, near-window requests.
 - Measured: lower raw input, tool calls and errors across several models (see AGENTS.md).
-- Measured: effective cost higher than baseline on caching providers (`docs/notes/prompt-cache-effect-2026-10-05.md`).
+- Measured: effective cost higher than baseline on caching providers when turns run back to back (`docs/notes/prompt-cache-effect-2026-10-05.md`).
 
 ## In progress
 
-Nothing. Project concluded 2026-10-13.
+Head-to-head retention-policy comparison: lifecycle rules (card) vs age/size pruning
+(OpenClaw-style) vs no pruning, on the ten-turn gate.
 
 ## Remaining
 
-None planned. If revisited, the only open lever is cache-aware projection
-(append-only history, retirement only at boundaries), gated on effective cost and
-correctness, not raw input.
+1. Head-to-head comparison (above).
+2. Cold-turn re-pricing: re-price existing reports treating every turn-first request as a cache miss for both arms (idle gaps longer than the cache TTL).
+3. Optional small-window gate on Kaggle (llama.cpp, not Ollama).
+4. Short write-up of findings.
 
 ## Last session
 
-Wound up the project: README status rewritten to concluded with the caching caveat,
-this doc created. Handoff docs in `docs/plans/` are kept as the record of their threads
-(notes and campaign scripts link to them); their status lines are frozen, not current.
+Reopened the project after the 2026-10-13 wind-up (README still says concluded; revisit
+after the comparison). Added small-window harness instrumentation with tests;
+`bun test` 181/181 pass, tsc and eslint clean.
 
 ## Next task
 
-None.
+Build the age/size pruning arm and a three-arm config; done when a unit test shows the
+arm prunes as specified and the config passes the runner's preflight.
 
 ## Decisions & gotchas
 
-- Concluded because raw-input savings become +45% to +63% effective cost on caching providers (+530% on Haiku); cause is per-turn header churn and Pi's single Anthropic breakpoint landing on the volatile status block.
-- Possible remaining niche: small/local models with short context and no cache discount. Unverified for very long sessions; a single turn is not capped.
+- Raw-input savings become +45% to +63% effective cost on caching providers in back-to-back ten-turn gates (+530% on Haiku); cause is per-turn header churn and Pi's single Anthropic breakpoint on the volatile status block. Harness turns have no idle gap, which favors the baseline's warm cache.
+- Break-even for a retirement of R tokens from P at cached ratio c: (1-c)(P-R)/(cR) later requests.
+- Prior art: OpenClaw prunes old tool results by age/size (cache-ttl mode waits for a cold cache); Hermes prunes tool results then summarizes. What is distinct here: lifecycle-driven retention and a deterministic execution-fact card. Untested against those policies so far.
+- Ollama can truncate an oversized prompt silently and Pi cannot detect it; use llama.cpp server for small-window runs. Pi's default compaction reserve (16,384) exceeds an 8K window.
 - Model-facing memory tools caused attention loops (70 vs 8 tool calls); keep the adapter tool-free.
 - Stubbed old turns (request + reply) made models skip tool calls; reverted (`docs/notes/stubbed-old-turns-2026-10-06.md`).
 - Stale planning constraints ("do not modify files") dominated GPT-5 Nano implementation turns; scope-note did not fix it.
+- `npm deprecate` was not run (vault `npmtoken` returned 403).
