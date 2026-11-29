@@ -24,9 +24,15 @@ type Handler = (...args: any[]) => any;
 
 function harness(
   cwd = process.cwd(),
-  options: { sessionId?: string; hasUI?: boolean } = {},
+  options: {
+    sessionId?: string;
+    hasUI?: boolean;
+    flags?: Record<string, string>;
+  } = {},
 ) {
   const flags = new Map<string, string | boolean>();
+  // Pi's built-ins are active alongside extension tools by default.
+  let activeTools: string[] = ["read", "bash", "edit", "write"];
   const handlers = new Map<string, Handler[]>();
   const tools: ToolDefinition[] = [];
   const entries: Array<{ customType: string; data: unknown }> = [];
@@ -38,7 +44,14 @@ function harness(
       if (options.default !== undefined) flags.set(name, options.default);
     },
     getFlag: (name: string) => flags.get(name),
-    registerTool: (tool: ToolDefinition) => tools.push(tool),
+    registerTool: (tool: ToolDefinition) => {
+      tools.push(tool);
+      if (!activeTools.includes(tool.name)) activeTools.push(tool.name);
+    },
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (names: string[]) => {
+      activeTools = [...names];
+    },
     registerCommand() {},
     appendEntry(customType: string, data: unknown) {
       entries.push({ customType, data });
@@ -55,6 +68,9 @@ function harness(
     },
   } as unknown as ExtensionAPI;
   agentContextCard(pi);
+  // Pi applies CLI flag values only after every extension has loaded.
+  for (const [name, value] of Object.entries(options.flags ?? {}))
+    flags.set(name, value);
   const context = {
     cwd,
     sessionManager: {
@@ -67,6 +83,7 @@ function harness(
   } as unknown as ExtensionContext;
   return {
     tools,
+    activeTools: () => [...activeTools],
     entries,
     sentMessages,
     sentUserMessages,
@@ -2062,5 +2079,196 @@ describe("Pi adapter", () => {
       "LATEST REQUEST: Now document it",
     );
     expect(statusIndex).toBe(out2!.messages.length - 3);
+  });
+});
+
+describe("context-card-steering flag", () => {
+  const passive = { flags: { "context-card-steering": "off" } };
+
+  test("defaults to on: update_card stays active and the audit records on", async () => {
+    const extension = harness();
+    await extension.start();
+    await extension.project([
+      { role: "user", content: "Inspect the project", timestamp: 1 },
+    ]);
+    expect(extension.activeTools()).toContain("update_card");
+    expect((extension.entries.at(-1)?.data as any).steeringMode).toBe("on");
+  });
+
+  test("off exposes zero extension tools and records off in the audit", async () => {
+    const extension = harness(process.cwd(), passive);
+    await extension.start();
+    await extension.project([
+      { role: "user", content: "Inspect the project", timestamp: 1 },
+    ]);
+    // Registered at load (flag values arrive after load), but never active.
+    expect(extension.activeTools()).toEqual(["read", "bash", "edit", "write"]);
+    expect(extension.entries.at(-1)?.customType).toBe(AUDIT_ENTRY_TYPE);
+    expect((extension.entries.at(-1)?.data as any).steeringMode).toBe("off");
+  });
+
+  test("off never sets tool_choice, even after a long no-mutation streak", async () => {
+    const extension = harness(process.cwd(), passive);
+    await extension.start();
+    await extension.input("Implement feature X");
+    for (let index = 0; index < 30; index += 1)
+      await extension.toolExecutionEnd({
+        toolName: "read",
+        isError: false,
+        result: { content: [{ type: "text", text: "x".repeat(50_000) }] },
+      });
+    const payload = {
+      model: "test-model",
+      messages: [{ role: "user", content: "test" }],
+      tools: [
+        { type: "function", function: { name: "update_card" } },
+        { type: "function", function: { name: "read" } },
+      ],
+    };
+    for (let index = 0; index < 5; index += 1) {
+      const result = (await extension.beforeProviderRequest(payload)) as any;
+      expect(result?.tool_choice).toBeUndefined();
+    }
+  });
+
+  test("off strips a stray update_card from the payload without touching tool_choice", async () => {
+    const extension = harness(process.cwd(), passive);
+    await extension.start();
+    await extension.input("Implement feature X");
+    for (let index = 0; index < 11; index += 1)
+      await extension.toolExecutionEnd({ toolName: "read", isError: false });
+    const payload = {
+      model: "test-model",
+      messages: [{ role: "user", content: "test" }],
+      tools: [
+        { type: "function", function: { name: "update_card" } },
+        { name: "update_card" },
+        { type: "function", function: { name: "read" } },
+      ],
+    };
+    await extension.beforeProviderRequest(payload);
+    const result = (await extension.beforeProviderRequest(payload)) as any;
+    expect(result.tools).toEqual([
+      { type: "function", function: { name: "read" } },
+    ]);
+    expect("tool_choice" in result).toBe(false);
+  });
+
+  test("off injects no message and blocks no call across repeated reads, searches and exploration", async () => {
+    const extension = harness(process.cwd(), passive);
+    await extension.start();
+    await extension.input("Implement feature X");
+    await extension.project([
+      { role: "user", content: "Implement feature X", timestamp: 1 },
+      ...readSeed("seed-1", "src/a.py"),
+    ]);
+    const calls: Array<[string, any]> = [];
+    for (let index = 0; index < 5; index += 1) {
+      calls.push(["read", { path: "src/a.py" }]);
+      calls.push(["read", { path: "src/a.py", offset: 1 + index, limit: 5 }]);
+      calls.push(["bash", { command: `grep -n foo src/file-${index}.py` }]);
+      calls.push(["bash", { command: "grep -n foo src/a.py" }]);
+      calls.push(["bash", { command: "grep -n foo src/a.py" }]);
+    }
+    for (let index = 0; index < 20; index += 1)
+      calls.push(["read", { path: `src/other-${index}.py` }]);
+    let id = 0;
+    for (const [toolName, args] of calls) {
+      const gate = await extension.call(`call-${id++}`, toolName, args, {});
+      expect(gate?.block).toBeUndefined();
+    }
+    await extension.turnEnd({
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+      stopReason: "stop",
+      timestamp: Date.now(),
+    } as unknown as AgentMessage);
+    expect(extension.sentUserMessages).toEqual([]);
+    expect(extension.sentMessages).toEqual([]);
+  });
+
+  test("off leaves the system prompt untouched in an unattended session", async () => {
+    const extension = harness(process.cwd(), { ...passive, hasUI: false });
+    await extension.start();
+    await extension.input("Implement feature X");
+    expect(await extension.beforeAgentStart("base prompt")).toBeUndefined();
+  });
+
+  test("projection output is identical between on and off for the same history", async () => {
+    const history: AgentMessage[] = [
+      { role: "user", content: "Fix the counter in src/a.py", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "l1",
+            name: "bash",
+            arguments: { command: "ls src" },
+          },
+        ],
+        stopReason: "toolUse",
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "l1",
+        toolName: "bash",
+        isError: false,
+        content: [{ type: "text", text: "a.py\nb.py" }],
+        timestamp: 3,
+      },
+      ...readSeed("r1", "src/a.py", "def count(): return 0"),
+      ...readSeed("r2", "src/a.py", "def count(): return 0"),
+      ...editSeed("e1", "src/a.py"),
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "t1",
+            name: "bash",
+            arguments: { command: "bun test" },
+          },
+        ],
+        stopReason: "toolUse",
+        timestamp: 4,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "t1",
+        toolName: "bash",
+        isError: false,
+        content: [{ type: "text", text: "1 pass" }],
+        timestamp: 5,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Fixed." }],
+        stopReason: "stop",
+        timestamp: 6,
+      },
+      { role: "user", content: "Now document it", timestamp: 7 },
+    ] as unknown as AgentMessage[];
+    const run = async (flags?: Record<string, string>) => {
+      const extension = harness(process.cwd(), { flags });
+      await extension.start();
+      await extension.input("Fix the counter in src/a.py");
+      await extension.turnEnd(history[history.length - 2]!);
+      await extension.input("Now document it");
+      const output = await extension.project(history);
+      const audit = { ...(extension.entries.at(-1)?.data as any) };
+      delete audit.steeringMode;
+      const messages = (output?.messages ?? []).map((message: any) => ({
+        ...message,
+        timestamp: 0,
+      }));
+      return { messages, audit };
+    };
+    const on = await run();
+    const off = await run({ "context-card-steering": "off" });
+    expect(on.audit.retiredMessages).toBeGreaterThan(0);
+    expect(off.messages).toEqual(on.messages);
+    expect(off.audit).toEqual(on.audit);
   });
 });

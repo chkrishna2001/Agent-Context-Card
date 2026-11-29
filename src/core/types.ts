@@ -132,6 +132,9 @@ export interface CardStateDetails {
 }
 
 export type PlanProjectionMode = "full" | "phase-aware";
+// "on": the adapter may add model-facing steering (update_card tool, forced
+// tool_choice, nudges, repeat-call blocks). "off": projection only.
+export type SteeringMode = "on" | "off";
 export type PlanProjectionState = "none" | "full" | "retired";
 export type PlanPhaseFramingMode = "off" | "scope-note";
 export type PlanPhaseFramingState =
@@ -229,6 +232,8 @@ export interface ProjectionAudit {
   // True when this request resent the turn's first projection plus the raw
   // messages added since, instead of a fresh projection.
   turnPinned?: boolean;
+  // Configured adapter steering mode for this request (see SteeringMode).
+  steeringMode?: SteeringMode;
   hotEvidence: EvidenceLease[];
   retiredProcessNotes?: string;
   invariantViolations?: import("./invariants").InvariantViolation[];

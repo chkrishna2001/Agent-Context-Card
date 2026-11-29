@@ -57,6 +57,7 @@ import {
   type RepositoryIdentity,
   type RepositoryProvenance,
   type ResumeStateDetails,
+  type SteeringMode,
   type TaskAnchor,
   type TaskAnchorDetails,
   type TaskSnapshot,
@@ -426,10 +427,33 @@ export default function agentContextCard(pi: ExtensionAPI): void {
       ? "scope-note"
       : "off";
 
+  pi.registerFlag("context-card-steering", {
+    description:
+      "Model-facing steering (update_card tool, forced tool_choice, nudges, repeat-call blocks): on or off (projection only; default: on)",
+    type: "string",
+    default: "on",
+  });
+
   const planProjectionMode = (): PlanProjectionMode =>
     pi.getFlag("context-card-plan-projection") === "phase-aware"
       ? "phase-aware"
       : "full";
+
+  // Read at every decision point, never cached at load: Pi applies CLI flag
+  // values only after every extension has loaded, so at load time getFlag
+  // still returns the default. That is also why update_card is registered
+  // unconditionally below and then removed from the active tool set at
+  // session_start when steering is off, rather than never registered.
+  const steeringMode = (): SteeringMode =>
+    pi.getFlag("context-card-steering") === "off" ? "off" : "on";
+  const steeringOff = (): boolean => steeringMode() === "off";
+
+  const deactivateCardTool = (): void => {
+    if (!steeringOff()) return;
+    const active = pi.getActiveTools();
+    if (active.includes("update_card"))
+      pi.setActiveTools(active.filter((name) => name !== "update_card"));
+  };
 
   const reconstruct = (ctx: ExtensionContext): void => {
     anchor = emptyAnchor();
@@ -633,6 +657,7 @@ export default function agentContextCard(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    deactivateCardTool();
     reconstruct(ctx);
     await resumeFromSessionCard(ctx);
     try {
@@ -696,7 +721,7 @@ export default function agentContextCard(pi: ExtensionAPI): void {
       "info",
       `before_agent_start fired; ctx.hasUI=${ctx.hasUI}; ctx.mode=${ctx.mode}`,
     );
-    if (ctx.hasUI) return undefined;
+    if (ctx.hasUI || steeringOff()) return undefined;
     // "Act, don't just describe" is the right push for an implementation
     // turn, but it directly contradicts a planning turn's own instruction to
     // produce a plan and not touch files - a model caught between the two
@@ -715,6 +740,8 @@ export default function agentContextCard(pi: ExtensionAPI): void {
     };
   });
   pi.on("tool_call", (event) => {
+    // Passive mode never blocks a call or injects a reflection message.
+    if (steeringOff()) return undefined;
     const name = event.toolName.toLocaleLowerCase();
     if (
       name === "update_card" ||
@@ -894,6 +921,7 @@ export default function agentContextCard(pi: ExtensionAPI): void {
     } else {
       progressStreak++;
       if (
+        !steeringOff() &&
         progressStreak >= PROGRESS_STREAK_NUDGE_THRESHOLD &&
         anchor.goal &&
         progressStreakNudgeStreak < PROGRESS_STREAK_NUDGE_STREAK_CAP
@@ -983,6 +1011,7 @@ export default function agentContextCard(pi: ExtensionAPI): void {
     if (previousTurnSettled) {
       currentTurn++;
       await saveSessionCard(ctx);
+      if (steeringOff()) return;
       // Threshold of 10 meaningful read/search/write tool calls since the last
       // successful update_card balances silent context loss against nagging.
       if (
@@ -1156,6 +1185,7 @@ export default function agentContextCard(pi: ExtensionAPI): void {
       originalChars: projection.originalChars,
       projectedChars,
       turnPinned: pinned !== undefined,
+      steeringMode: steeringMode(),
       retiredMessages: (pinned ?? projection).retiredMessages,
       retiredTurns: (pinned ?? projection).retiredTurns,
       retired: (pinned ?? projection).retired,
@@ -1450,6 +1480,27 @@ export default function agentContextCard(pi: ExtensionAPI): void {
     }
     if (!Array.isArray(tools)) {
       return undefined;
+    }
+    if (steeringOff()) {
+      // Defensive: session_start already removed update_card from the
+      // active tools, so this normally leaves the payload untouched. Never
+      // sets or alters tool_choice.
+      const isCardTool = (tool: unknown): boolean => {
+        if (tool === null || typeof tool !== "object") return false;
+        const record = tool as {
+          name?: unknown;
+          function?: { name?: unknown };
+        };
+        return (
+          record.name === "update_card" ||
+          record.function?.name === "update_card"
+        );
+      };
+      if (!tools.some(isCardTool)) return undefined;
+      return {
+        ...payloadWithOrder,
+        tools: tools.filter((tool) => !isCardTool(tool)),
+      };
     }
     const hasUpdateCard = tools.some(
       (tool): tool is { function: { name: string } } =>
