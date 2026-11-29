@@ -39,15 +39,44 @@ export const RETENTION_VARIANTS = [
   { name: "card", extension: true, sessionMode: "continue" },
 ];
 
+export const PASSIVE_VARIANTS = [
+  { name: "baseline", extension: false, sessionMode: "continue" },
+  {
+    name: "card-passive",
+    extension: true,
+    extensionFlags: { "context-card-steering": "off" },
+    sessionMode: "continue",
+  },
+];
+
+const ARM_SETS = {
+  retention: {
+    variants: RETENTION_VARIANTS,
+    label: "retention policies",
+    candidate: "card",
+  },
+  passive: {
+    variants: PASSIVE_VARIANTS,
+    label: "passive card",
+    candidate: "card-passive",
+  },
+};
+
 // The public URL goes through a Cloudflare Tunnel, which aborts any request
 // whose origin takes over 100 s to answer (524). Runs use host-proxy.mjs on
 // localhost, which reaches the same router over the LAN.
 export const RETENTION_BASE_URL = "http://127.0.0.1:8787/v1";
 
-export function deriveRetentionConfig(source, baseUrl = RETENTION_BASE_URL) {
+export function deriveRetentionConfig(
+  source,
+  baseUrl = RETENTION_BASE_URL,
+  arms = "retention",
+) {
+  const armSet = ARM_SETS[arms];
+  if (!armSet) throw new Error(`Unknown arm set: ${arms}`);
   return {
     ...source,
-    name: `${source.name} (retention policies)`,
+    name: `${source.name} (${armSet.label})`,
     model: `${RETENTION_PROVIDER}/${RETENTION_MODEL_ID}`,
     contextWindow: RETENTION_CONTEXT_WINDOW,
     agentFiles: {
@@ -73,8 +102,8 @@ export function deriveRetentionConfig(source, baseUrl = RETENTION_BASE_URL) {
         },
       },
     },
-    variants: RETENTION_VARIANTS,
-    comparison: { baseline: "baseline", candidate: "card" },
+    variants: armSet.variants,
+    comparison: { baseline: "baseline", candidate: armSet.candidate },
   };
 }
 
@@ -105,7 +134,7 @@ async function main() {
     );
     await writeFile(
       configPath,
-      `${JSON.stringify(deriveRetentionConfig(source, args["base-url"]), null, 2)}\n`,
+      `${JSON.stringify(deriveRetentionConfig(source, args["base-url"] ?? RETENTION_BASE_URL, args.arms ?? "retention"), null, 2)}\n`,
     );
     derived.push({ ...entry, configPath });
   }

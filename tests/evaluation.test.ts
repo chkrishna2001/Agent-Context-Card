@@ -608,6 +608,43 @@ describe("SWE-bench retention policy configs", () => {
   });
 });
 
+describe("SWE-bench passive card configs", () => {
+  const root = path.join(import.meta.dir, "..");
+  const json = (file: string) =>
+    JSON.parse(readFileSync(path.join(root, file), "utf8"));
+
+  test("keep each instance's turns and compare baseline with the passive card", () => {
+    const manifest = json("evaluation/benchmarks/passive/manifest.json");
+    expect(manifest).toHaveLength(10);
+    const retention = json("evaluation/benchmarks/retention/manifest.json");
+    for (const entry of retention)
+      expect(manifest.map((item: any) => item.id)).toContain(entry.id);
+    for (const entry of manifest) {
+      const config = json(entry.configPath);
+      const source = json(`evaluation/benchmarks/generated/${entry.id}.json`);
+      expect(config.turns).toEqual(source.turns);
+      expect(config.workspace).toEqual(source.workspace);
+      expect(config.benchmark).toEqual(source.benchmark);
+      expect(config.timeoutMs).toBe(source.timeoutMs);
+      expect(config.model).toBe("air/router-glm-4-7");
+      expect(config.variants).toEqual([
+        { name: "baseline", extension: false, sessionMode: "continue" },
+        {
+          name: "card-passive",
+          extension: true,
+          extensionFlags: { "context-card-steering": "off" },
+          sessionMode: "continue",
+        },
+      ]);
+      expect(config.comparison.candidate).toBe("card-passive");
+      expect(checkContextWindowConfig(config, config.model)).toBe(131_072);
+      const provider = config.agentFiles["models.json"].providers.air;
+      expect(provider.apiKey).toBe("$AIR_API_KEY");
+      expect(provider.baseUrl).toBe("http://127.0.0.1:8787/v1");
+    }
+  });
+});
+
 describe("small context window config", () => {
   const model = "local/qwen";
   const config = (contextWindow: number, reserveTokens?: number) => ({
