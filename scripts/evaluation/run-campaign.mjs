@@ -78,7 +78,7 @@ async function providerErrorRate(reportPath) {
   return errors / requests;
 }
 
-function runOne(configPath, model, outputDir, repeats) {
+function runOne(configPath, model, outputDir, repeats, variant) {
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
@@ -92,6 +92,7 @@ function runOne(configPath, model, outputDir, repeats) {
         outputDir,
         "--repeats",
         String(repeats),
+        ...(variant ? ["--variant", variant] : []),
       ],
       { stdio: "inherit", cwd: process.cwd() },
     );
@@ -112,7 +113,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.instances || !args.models || !args.output)
     throw new Error(
-      "Usage: node scripts/evaluation/run-campaign.mjs --instances <manifest.json> --models <p/m,p/m,...> --output <dir> [--repeats n]",
+      "Usage: node scripts/evaluation/run-campaign.mjs --instances <manifest.json> --models <p/m,p/m,...> --output <dir> [--repeats n] [--variant name]",
     );
   const instances = JSON.parse(
     await readFile(path.resolve(process.cwd(), args.instances), "utf8"),
@@ -122,7 +123,6 @@ async function main() {
     .map((m) => m.trim())
     .filter(Boolean);
   const repeats = Number.parseInt(String(args.repeats ?? "3"), 10);
-  const expectedRunCount = repeats * 2; // baseline + card, each repeated `repeats` times
   const campaignRoot = path.resolve(process.cwd(), args.output);
   await mkdir(campaignRoot, { recursive: true });
 
@@ -154,7 +154,18 @@ async function main() {
         // No cancel file - keep going.
       }
 
-      const outputDir = path.join(campaignRoot, instance.id, modelDir);
+      // One run per variant per repeat (baseline + card unless the config
+      // lists more, e.g. the retention-policy arms).
+      const config = JSON.parse(await readFile(instance.configPath, "utf8"));
+      // --variant runs a single arm into its own directory, so several
+      // campaigns (one per arm) can run in parallel without sharing a report.
+      const variant = args.variant ? String(args.variant) : undefined;
+      const expectedRunCount = variant
+        ? repeats
+        : repeats * (config.variants?.length ?? 2);
+      const outputDir = variant
+        ? path.join(campaignRoot, instance.id, modelDir, safeName(variant))
+        : path.join(campaignRoot, instance.id, modelDir);
       const reportPath = path.join(outputDir, "report.json");
 
       if (await reportLooksDone(reportPath, expectedRunCount)) {
@@ -169,6 +180,7 @@ async function main() {
         model,
         outputDir,
         repeats,
+        variant,
       );
       const done = await reportLooksDone(reportPath, expectedRunCount);
 

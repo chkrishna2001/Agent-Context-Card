@@ -573,6 +573,34 @@ describe("retention policy comparison config", () => {
   });
 });
 
+describe("SWE-bench retention policy configs", () => {
+  const root = path.join(import.meta.dir, "..");
+  const json = (file: string) =>
+    JSON.parse(readFileSync(path.join(root, file), "utf8"));
+
+  test("keep each instance's turns and run four arms on one declared model", () => {
+    const manifest = json("evaluation/benchmarks/retention/manifest.json");
+    expect(manifest).toHaveLength(5);
+    for (const entry of manifest) {
+      const config = json(entry.configPath);
+      const source = json(`evaluation/benchmarks/generated/${entry.id}.json`);
+      expect(config.turns).toEqual(source.turns);
+      expect(config.workspace).toEqual(source.workspace);
+      expect(config.benchmark).toEqual(source.benchmark);
+      expect(config.variants.map((variant: any) => variant.name)).toEqual([
+        "baseline",
+        "openclaw",
+        "age-only",
+        "card",
+      ]);
+      expect(checkContextWindowConfig(config, config.model)).toBe(131_072);
+      expect(config.agentFiles["models.json"].providers.air.apiKey).toBe(
+        "$AIR_API_KEY",
+      );
+    }
+  });
+});
+
 describe("small context window config", () => {
   const model = "local/qwen";
   const config = (contextWindow: number, reserveTokens?: number) => ({

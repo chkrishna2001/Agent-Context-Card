@@ -64,7 +64,7 @@ not required to continue this thread:
    ```json
    "ai-inference-router": {
      "baseUrl": "http://localhost/AiRouter/v1",
-     "apiKey": "air_sJuvU4JfpoH1RoZsinvtmPZ0Wcphb2e",
+     "apiKey": "<router API key: see the vault; never commit it>",
      "authHeader": true,
      "models": [
        { "id": "mycoder", ... },
@@ -216,7 +216,7 @@ earlier in the same invocation.
 If the router service (`http://localhost/AiRouter/v1`) isn't reachable,
 nothing here will work regardless of scripts/config — check that first
 (`curl http://localhost/AiRouter/v1/models -H "Authorization: Bearer
-air_sJuvU4JfpoH1RoZsinvtmPZ0Wcphb2e"`, expect an HTTP 200 with a model
+<router API key: see the vault; never commit it>"`, expect an HTTP 200 with a model
 list) before assuming a quota stop.
 
 To regenerate the same 25-instance sample from scratch (e.g. to verify

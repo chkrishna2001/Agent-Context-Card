@@ -1,0 +1,32 @@
+[
+  {
+    "id": "sympy__sympy-15976",
+    "configPath": "evaluation/benchmarks/retention/sympy__sympy-15976.json",
+    "repo": "sympy/sympy",
+    "difficulty": "15 min - 1 hour"
+  },
+  {
+    "id": "sympy__sympy-15875",
+    "configPath": "evaluation/benchmarks/retention/sympy__sympy-15875.json",
+    "repo": "sympy/sympy",
+    "difficulty": "<15 min fix"
+  },
+  {
+    "id": "sphinx-doc__sphinx-8593",
+    "configPath": "evaluation/benchmarks/retention/sphinx-doc__sphinx-8593.json",
+    "repo": "sphinx-doc/sphinx",
+    "difficulty": "15 min - 1 hour"
+  },
+  {
+    "id": "pydata__xarray-4094",
+    "configPath": "evaluation/benchmarks/retention/pydata__xarray-4094.json",
+    "repo": "pydata/xarray",
+    "difficulty": "<15 min fix"
+  },
+  {
+    "id": "django__django-13925",
+    "configPath": "evaluation/benchmarks/retention/django__django-13925.json",
+    "repo": "django/django",
+    "difficulty": "15 min - 1 hour"
+  }
+]

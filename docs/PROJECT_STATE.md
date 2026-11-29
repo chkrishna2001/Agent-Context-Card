@@ -1,6 +1,6 @@
 # Project state
 
-Last updated 2026-11-22 by retention-policy comparison setup.
+Last updated 2026-11-29 by SWE-bench retention comparison launch.
 
 ## Purpose & shape
 
@@ -23,27 +23,33 @@ Full narrative: `AGENTS.md`, `docs/design-and-evaluation.md`.
 
 ## In progress
 
-Head-to-head retention-policy comparison: set up and unit-tested, not yet run.
+SWE-bench retention-policy comparison, n=1, running: 5 instances
+(`evaluation/benchmarks/retention/manifest.json`) x 4 arms (baseline, openclaw, age-only,
+card) on `air/router-glm-4-7` (router at air.chirravuris.com, key from vault `kaggle-air`
+via `AIR_API_KEY`), one campaign per arm in parallel, output
+`.agent-context-card/e/retention-swe-n1/<instance>/<model>/<arm>/`.
 
 ## Remaining
 
-1. Run the head-to-head comparison (n=3) and analyze correctness, cost, compactions per arm.
-2. Cold-turn re-pricing: re-price existing reports treating every turn-first request as a cache miss for both arms (idle gaps longer than the cache TTL).
-3. Optional small-window gate on Kaggle (llama.cpp, not Ollama).
-4. Short write-up of findings.
+1. Finish the SWE-bench comparison, grade patches (`grade-swebench.mjs --wsl`), compare arms on resolution, provider input, cache-effective cost, compactions.
+2. The ten-turn 16K config is not informative: its largest request is ~4-4.6K tokens, so no arm is stressed. Kept for reference only.
+3. Cold-turn re-pricing: re-price existing reports treating every turn-first request as a cache miss for both arms (idle gaps longer than the cache TTL).
+4. Optional small-window gate on Kaggle (llama.cpp, not Ollama).
+5. Short write-up of findings.
 
 ## Last session
 
-Committed small-window instrumentation (`ba82908`), then built the OpenClaw-style
-comparison arm, per-variant `extensionPath` in the runner, and the four-arm config.
-`bun test` 188/188, tsc and eslint clean; Pi loads the arm (`--help` lists its flag).
-No live run yet.
+Added `derive-retention-configs.mjs` (four-arm configs from generated SWE-bench configs),
+per-config variant counts and `--variant` in `run-campaign.mjs`, and redacted a router
+API key that had been committed in `docs/plans/swebench-pilot-campaign.md` (still in git
+history; needs rotation). `bun test` 189/189, tsc and eslint clean. Launched the n=1
+comparison.
 
 ## Next task
 
-Smoke-run one turn per arm, then the full n=3 comparison:
-`OLLAMA_CLOUD_API_KEY=... node scripts/evaluation/run.mjs --config evaluation/configs/pi-ten-turn-retention-policies.json --repeats 3`.
-Done when the report has all four arms graded and the context-window table filled.
+When all four arm campaigns finish: grade each patch, then tabulate per instance and arm.
+Done when a results table (resolution, input, requests, compactions, duration) exists for
+all 20 runs.
 
 ## Decisions & gotchas
 
@@ -56,4 +62,6 @@ Done when the report has all four arms graded and the context-window table fille
 - Model-facing memory tools caused attention loops (70 vs 8 tool calls); keep the adapter tool-free.
 - Stubbed old turns (request + reply) made models skip tool calls; reverted (`docs/notes/stubbed-old-turns-2026-10-06.md`).
 - Stale planning constraints ("do not modify files") dominated GPT-5 Nano implementation turns; scope-note did not fix it.
+- Instances were chosen as the five with the largest gemma4 baseline input in the 2026-09 pilot-25 campaign (selection on baseline load, not on card outcome). gemma4 and nemotron router aliases currently fail (provider 402); every GLM run in pilot-25 died at ~2K tokens, so check the first GLM runs before trusting the campaign.
+- The router caches whole responses for requests without temperature > 0; the user reports it is not enabled for this alias. Audit router logs for `PromptCache` hits if repeats look identical.
 - `npm deprecate` was not run (vault `npmtoken` returned 403).
