@@ -78,6 +78,20 @@ async function providerErrorRate(reportPath) {
   return errors / requests;
 }
 
+// Runs whose agent touched a path outside its isolated workspace
+// (run.mjs marks them valid: false; see metrics.mjs auditWorkspaceEscapes).
+// They are complete but not comparable, so they are counted rather than
+// retried. Reports from before the audit existed have no `valid` field and
+// count as unaudited.
+async function isolationCounts(reportPath) {
+  const report = JSON.parse(await readFile(reportPath, "utf8"));
+  const runs = report.runs ?? [];
+  return {
+    invalid: runs.filter((run) => run.valid === false).length,
+    unaudited: runs.filter((run) => run.valid === undefined).length,
+  };
+}
+
 function runOne(configPath, model, outputDir, repeats, variant) {
   return new Promise((resolve) => {
     const child = spawn(
@@ -109,6 +123,13 @@ function runOne(configPath, model, outputDir, repeats, variant) {
 const CONSECUTIVE_BAD_STOP_THRESHOLD = 2;
 const HIGH_ERROR_RATE_THRESHOLD = 0.5;
 
+function isolationSummary(summary) {
+  const unaudited = summary.unauditedRuns
+    ? ` (${summary.unauditedRuns} unaudited)`
+    : "";
+  return `${summary.invalidRuns} invalid run(s) with workspace escapes${unaudited}`;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.instances || !args.models || !args.output)
@@ -126,7 +147,23 @@ async function main() {
   const campaignRoot = path.resolve(process.cwd(), args.output);
   await mkdir(campaignRoot, { recursive: true });
 
-  const summary = { done: 0, skipped: 0, badExit: 0, highErrorRate: 0 };
+  const summary = {
+    done: 0,
+    skipped: 0,
+    badExit: 0,
+    highErrorRate: 0,
+    invalidRuns: 0,
+    unauditedRuns: 0,
+  };
+  const countIsolation = async (reportPath, label) => {
+    const counts = await isolationCounts(reportPath);
+    summary.invalidRuns += counts.invalid;
+    summary.unauditedRuns += counts.unaudited;
+    if (counts.invalid > 0)
+      console.error(
+        `INVALID (workspace escape): ${counts.invalid} run(s) in ${label}`,
+      );
+  };
   const cancelPath = path.join(campaignRoot, "CANCEL");
 
   let cancelled = false;
@@ -171,6 +208,7 @@ async function main() {
       if (await reportLooksDone(reportPath, expectedRunCount)) {
         console.log(`SKIP (already complete): ${instance.id} / ${model}`);
         summary.skipped++;
+        await countIsolation(reportPath, `${instance.id} / ${model}`);
         continue;
       }
 
@@ -191,6 +229,7 @@ async function main() {
         summary.badExit++;
         consecutiveBad++;
       } else {
+        await countIsolation(reportPath, `${instance.id} / ${model}`);
         const rate = await providerErrorRate(reportPath);
         if (rate > HIGH_ERROR_RATE_THRESHOLD) {
           console.error(
@@ -219,7 +258,8 @@ async function main() {
         );
         console.error(
           `Progress so far: ${summary.done} done, ${summary.skipped} skipped, ` +
-            `${summary.badExit} crashed, ${summary.highErrorRate} high-error-rate.`,
+            `${summary.badExit} crashed, ${summary.highErrorRate} high-error-rate, ` +
+            `${isolationSummary(summary)}.`,
         );
         process.exitCode = 1;
         return;
@@ -227,9 +267,11 @@ async function main() {
     }
   }
 
+  if (summary.invalidRuns > 0) process.exitCode = 1;
   console.log(
     `\nCampaign complete: ${summary.done} done, ${summary.skipped} skipped, ` +
-      `${summary.badExit} crashed, ${summary.highErrorRate} high-error-rate.`,
+      `${summary.badExit} crashed, ${summary.highErrorRate} high-error-rate, ` +
+      `${isolationSummary(summary)}.`,
   );
 }
 

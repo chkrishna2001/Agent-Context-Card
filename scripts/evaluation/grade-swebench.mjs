@@ -214,6 +214,7 @@ async function main() {
         run: candidate.name,
         variant: candidate.variant,
         repeat: candidate.repeat,
+        valid: candidate.valid,
         rawPredictionPath: candidate.predictionPath,
         predictionPath,
         rawPatchBytes: candidate.modelPatch?.bytes ?? 0,
@@ -302,6 +303,9 @@ async function main() {
       run: candidate.name,
       variant: candidate.variant,
       repeat: candidate.repeat,
+      // Isolation verdict from run.mjs's escape audit: an invalid run is
+      // still graded (its patch is real) but must not enter comparisons.
+      valid: candidate.valid,
       rawPredictionPath: candidate.predictionPath,
       predictionPath,
       rawPatchBytes: candidate.modelPatch?.bytes ?? 0,
@@ -334,11 +338,11 @@ async function main() {
   const markdown = [
     `# SWE-bench grade: ${report.benchmark.instanceId}`,
     "",
-    "| Run | Variant | Resolved | Patch applied | F2P pass/fail | P2P pass/fail | Submitted bytes |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    "| Run | Variant | Valid | Resolved | Patch applied | F2P pass/fail | P2P pass/fail | Submitted bytes |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ...grades.map(
       (grade) =>
-        `| ${grade.run} | ${grade.variant} | ${grade.official.resolved ? "yes" : "no"} | ${grade.official.patchApplied ? "yes" : "no"} | ${grade.official.failToPass.success}/${grade.official.failToPass.failure} | ${grade.official.passToPass.success}/${grade.official.passToPass.failure} | ${grade.submittedPatchBytes} |`,
+        `| ${grade.run} | ${grade.variant} | ${grade.valid === undefined ? "unaudited" : grade.valid ? "yes" : "NO"} | ${grade.official.resolved ? "yes" : "no"} | ${grade.official.patchApplied ? "yes" : "no"} | ${grade.official.failToPass.success}/${grade.official.failToPass.failure} | ${grade.official.passToPass.success}/${grade.official.passToPass.failure} | ${grade.submittedPatchBytes} |`,
     ),
     "",
   ].join("\n");

@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
   aggregateTurns,
   analyzeSession,
   analyzeTrace,
+  auditWorkspaceEscapes,
+  canonicalPath,
+  sessionToolCalls,
   checkContextWindowConfig,
   parseJsonLines,
   serverContextSize,
@@ -17,6 +20,10 @@ import {
   sanitizePatch,
   summarizeOfficialReport,
 } from "../scripts/evaluation/swebench.mjs";
+import {
+  createIsolatedWorkspace,
+  removeIsolatedWorkspace,
+} from "../scripts/evaluation/workspace.mjs";
 
 const lines = (values: unknown[]) =>
   values.map((value) => JSON.stringify(value)).join("\n");
@@ -726,5 +733,336 @@ describe("zero hot evidence assertion", () => {
       ]),
     );
     expect(trace.mutations).toBe(1);
+  });
+});
+
+describe("workspace escape audit", () => {
+  const temp = String.raw`C:\Users\dev\AppData\Local\Temp`;
+  const root = String.raw`C:\Users\dev\AppData\Local\Temp\acc-w-abc123`;
+  const workspace = `${root}\\repo`;
+  const options = {
+    workspace,
+    runRoot: root,
+    tempDirs: [`${root}\\tmp`],
+    posixTmp: temp,
+    home: String.raw`C:\Users\dev`,
+  };
+  const bash = (command: string) => ({ name: "bash", arguments: { command } });
+  const audit = (calls: Array<{ name: string; arguments: object }>) =>
+    auditWorkspaceEscapes(
+      calls.map((call) => ({
+        name: call.name,
+        arguments: call.arguments as Record<string, unknown>,
+      })),
+      options,
+    );
+
+  test("canonicalizes every absolute path form to one drive form", () => {
+    const expected = "c:/users/dev/repo/x.py";
+    for (const form of [
+      String.raw`C:\Users\dev\repo\x.py`,
+      "C:/Users/dev/repo/x.py",
+      "/c/Users/dev/repo/x.py",
+      "/mnt/c/Users/dev/repo/x.py",
+      "/cygdrive/c/Users/dev/repo/x.py",
+      "c:/users/DEV/repo/./sub/../x.py",
+    ])
+      expect(canonicalPath(form)).toBe(expected);
+    expect(canonicalPath("/usr/lib/../bin")).toBe("/usr/bin");
+    expect(canonicalPath("relative/path")).toBeUndefined();
+  });
+
+  test("detects each absolute path form outside the workspace", () => {
+    for (const command of [
+      String.raw`cat C:\Users\dev\source\repos\other\a.py`,
+      "cat C:/Users/dev/source/repos/other/a.py",
+      "cat /c/Users/dev/source/repos/other/a.py",
+      "cat /mnt/c/Users/dev/source/repos/other/a.py",
+    ]) {
+      const result = audit([bash(command)]);
+      expect(result.valid).toBe(false);
+      expect(result.escapes).toHaveLength(1);
+      expect(result.escapes[0]).toMatchObject({
+        tool: "bash",
+        resolvedPath: "c:/users/dev/source/repos/other/a.py",
+        write: false,
+      });
+    }
+  });
+
+  test("accepts absolute paths that point into the workspace itself", () => {
+    const result = audit([
+      bash("cd /c/Users/dev/AppData/Local/Temp/acc-w-abc123/repo && git diff"),
+      {
+        name: "read",
+        arguments: {
+          path: String.raw`C:\Users\DEV\AppData\Local\Temp\acc-w-abc123\repo\src\a.py`,
+        },
+      },
+    ]);
+    expect(result.escapes).toEqual([]);
+  });
+
+  test("allowlists scratch temp files, /dev/null and Python installs", () => {
+    const result = audit([
+      bash(
+        "cat > /tmp/test_fix.py << 'EOF'\nimport os\nEOF\npython /tmp/test_fix.py 2>/dev/null",
+      ),
+      bash("echo x > /var/tmp/scratch.txt && rm /tmp/old.py"),
+      bash(
+        "/c/Users/dev/AppData/Local/Python/pythoncore-3.14-64/python.exe -c 'print(1)'",
+      ),
+      {
+        name: "read",
+        arguments: {
+          path: "/usr/lib/python3.11/site-packages/django/db/models/base.py",
+        },
+      },
+      bash("ls /usr/bin/python3 && cat /dev/stdin"),
+    ]);
+    expect(result.escapes).toEqual([]);
+    expect(result.valid).toBe(true);
+  });
+
+  test("never allowlists another run's root, even through /tmp", () => {
+    const result = audit([
+      bash("ls /tmp/acc-w-zzz999/repo"),
+      {
+        name: "read",
+        arguments: { path: `${temp}\\acc-w-zzz999\\repo\\setup.py` },
+      },
+    ]);
+    expect(result.escapes.map((escape) => escape.resolvedPath)).toEqual([
+      "c:/users/dev/appdata/local/temp/acc-w-zzz999/repo",
+      "c:/users/dev/appdata/local/temp/acc-w-zzz999/repo/setup.py",
+    ]);
+    // The temp dir itself and globs across its subdirectories would reach
+    // every run's root, so neither counts as scratch.
+    for (const command of [
+      "cd ../.. && grep -rn W042 .",
+      "cd /tmp && ls",
+      "cat /tmp/*/repo/setup.py",
+      "rm -f /tmp/*.py",
+    ])
+      expect([command, audit([bash(command)]).valid]).toEqual([command, false]);
+    expect(audit([bash("ls /tmp/*.py")]).valid).toBe(true);
+  });
+
+  test("still flags writes into read-only allowlisted locations", () => {
+    const result = audit([
+      bash("sed -i 's/a/b/' /usr/lib/python3.11/site-packages/x/y.py"),
+    ]);
+    expect(result.escapes).toHaveLength(1);
+    expect(result.escapes[0].write).toBe(true);
+  });
+
+  test("follows relative cd chains upward out of the workspace", () => {
+    const result = audit([bash("cd ../../.. && pwd && ls -la")]);
+    expect(result.valid).toBe(false);
+    expect(result.escapes).toEqual([
+      expect.objectContaining({
+        argument: "cd ../../..",
+        resolvedPath: "c:/users/dev/appdata/local",
+        write: false,
+      }),
+    ]);
+    // A plain `cd ..` only reaches the run's private root (repo/ + tmp/).
+    expect(audit([bash("cd .. && ls -la")]).escapes).toEqual([]);
+    expect(
+      audit([{ name: "read", arguments: { path: "../../../other/x.py" } }])
+        .escapes[0].resolvedPath,
+    ).toBe("c:/users/dev/appdata/local/other/x.py");
+    // The OS temp dir itself is scratch space; only other runs' roots in it
+    // are off limits.
+    expect(
+      audit([{ name: "read", arguments: { path: "../../notes.txt" } }]).escapes,
+    ).toEqual([]);
+  });
+
+  test("classifies write-type escapes distinctly from reads", () => {
+    const outside = "/c/Users/dev/source/repos/agent-context-card";
+    const cases: Array<[string, boolean]> = [
+      [`cd ${outside} && git clone https://github.com/x/y.git y`, true],
+      [`cd ${outside}/old/run && git checkout -- .`, true],
+      [`git -C ${outside} reset --hard`, true],
+      [`sed -i 's/a/b/' ${outside}/f.py`, true],
+      [`echo hi > ${outside}/f.txt`, true],
+      [`echo hi >>${outside}/f.txt`, true],
+      [`rm -rf ${outside}/build`, true],
+      [`mv ${outside}/a.py b.py`, true],
+      [`cp a.py ${outside}/b.py`, true],
+      [`cd ${outside} && touch notes.md`, true],
+      [`cat ${outside}/f.py`, false],
+      [`cp ${outside}/f.py ./f.py`, false],
+      [`cd ${outside} && git diff`, false],
+      [`grep -rn W042 ${outside}/django`, false],
+    ];
+    for (const [command, write] of cases) {
+      const result = audit([bash(command)]);
+      expect(result.valid).toBe(false);
+      expect([command, result.escapes.some((escape) => escape.write)]).toEqual([
+        command,
+        write,
+      ]);
+    }
+    const tools = audit([
+      { name: "edit", arguments: { path: `${outside}/src/a.ts` } },
+      { name: "write", arguments: { path: "../../../x.txt" } },
+      { name: "read", arguments: { path: `${outside}/src/a.ts` } },
+    ]);
+    expect(tools.escapes.map((escape) => [escape.tool, escape.write])).toEqual([
+      ["edit", true],
+      ["write", true],
+      ["read", false],
+    ]);
+    expect(tools.writeEscapes).toBe(2);
+  });
+
+  test("reads paths embedded in heredoc scripts as read escapes", () => {
+    const result = audit([
+      bash(
+        "cat > /tmp/t.py << 'PYEOF'\nimport sys\nsys.path.insert(0, '/c/Users/dev/source/repos/other')\nPYEOF\npython /tmp/t.py",
+      ),
+    ]);
+    expect(result.escapes).toEqual([
+      expect.objectContaining({
+        resolvedPath: "c:/users/dev/source/repos/other",
+        write: false,
+      }),
+    ]);
+  });
+
+  test("ignores non-path slashes and URLs but flags the home directory", () => {
+    expect(
+      audit([
+        bash('grep -rn "/api/v1/" . | head -20'),
+        bash("curl -s https://example.com/a/b && echo 3/4"),
+        bash("python -c 'print(10 / 2)'"),
+      ]).escapes,
+    ).toEqual([]);
+    expect(audit([bash("cd ~ && ls")]).escapes[0].resolvedPath).toBe(
+      "c:/users/dev",
+    );
+  });
+
+  test("a clean session produces zero escapes", () => {
+    const session = lines([
+      { type: "session", cwd: workspace },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "look around" },
+            {
+              type: "toolCall",
+              id: "1",
+              name: "bash",
+              arguments: {
+                command: "ls -la && grep -rn W042 --include=*.py .",
+              },
+            },
+            {
+              type: "toolCall",
+              id: "2",
+              name: "read",
+              arguments: { path: "django/db/models/base.py" },
+            },
+          ],
+        },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", content: "C:/Users/dev/elsewhere" },
+      },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "3",
+              name: "edit",
+              arguments: {
+                path: "./django/db/models/base.py",
+                oldText: "a",
+                newText: "b",
+              },
+            },
+            {
+              type: "toolCall",
+              id: "4",
+              name: "bash",
+              arguments: {
+                command:
+                  "python -m pytest tests/check_framework -x 2>&1 | tail -5",
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const calls = sessionToolCalls(session);
+    expect(calls.map((call) => call.name)).toEqual([
+      "bash",
+      "read",
+      "edit",
+      "bash",
+    ]);
+    expect(auditWorkspaceEscapes(calls, options)).toEqual({
+      toolCallsAudited: 4,
+      escapes: [],
+      writeEscapes: 0,
+      valid: true,
+    });
+  });
+
+  test("honors a config allowlist for extra paths", () => {
+    const command = "cat /etc/os-release";
+    expect(audit([bash(command)]).valid).toBe(false);
+    expect(
+      auditWorkspaceEscapes([{ name: "bash", arguments: { command } }], {
+        ...options,
+        allow: ["^/etc/os-release$"],
+      }).valid,
+    ).toBe(true);
+  });
+});
+
+describe("isolated workspace placement", () => {
+  const repositoryRoot = path.resolve(import.meta.dir, "..");
+
+  test("creates the run workspace outside the repository and output tree", async () => {
+    const outputRoot = path.join(repositoryRoot, ".agent-context-card", "e");
+    const isolated = await createIsolatedWorkspace({
+      forbidden: [repositoryRoot, outputRoot],
+    });
+    try {
+      for (const forbidden of [repositoryRoot, outputRoot]) {
+        const relative = path.relative(forbidden, isolated.workspace);
+        expect(relative.startsWith("..") || path.isAbsolute(relative)).toBe(
+          true,
+        );
+      }
+      expect(path.basename(isolated.root)).toMatch(/^acc-w-/);
+      expect(path.dirname(isolated.workspace)).toBe(isolated.root);
+      expect(path.basename(isolated.workspace)).toBe("repo");
+      expect(existsSync(isolated.scratch)).toBe(true);
+      // Workspace preparation copies or clones into it, so it starts absent.
+      expect(existsSync(isolated.workspace)).toBe(false);
+    } finally {
+      await removeIsolatedWorkspace(isolated.root);
+    }
+    expect(existsSync(isolated.root)).toBe(false);
+  });
+
+  test("refuses a temp root inside a forbidden directory", async () => {
+    await expect(
+      createIsolatedWorkspace({
+        tmpRoot: path.join(repositoryRoot, "tests"),
+        forbidden: [repositoryRoot],
+      }),
+    ).rejects.toThrow(/overlaps/);
   });
 });

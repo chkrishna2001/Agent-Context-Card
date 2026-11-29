@@ -34,3 +34,41 @@ export function checkContextWindowConfig(
   model: string,
 ): number | undefined;
 export function serverContextSize(props: unknown): number | undefined;
+
+export const WORKSPACE_ROOT_PREFIX: string;
+export const ESCAPE_ALLOWLIST: Array<{
+  name: string;
+  read: boolean;
+  write: boolean;
+}>;
+export function canonicalPath(value: string): string | undefined;
+export interface SessionToolCall {
+  id?: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+export function sessionToolCalls(text: string): SessionToolCall[];
+export interface WorkspaceEscape {
+  tool: string;
+  toolCallId?: string;
+  argument: string;
+  resolvedPath: string;
+  write: boolean;
+}
+export interface WorkspaceEscapeAudit {
+  toolCallsAudited: number;
+  escapes: WorkspaceEscape[];
+  writeEscapes: number;
+  valid: boolean;
+}
+export function auditWorkspaceEscapes(
+  toolCalls: SessionToolCall[],
+  options: {
+    workspace: string;
+    runRoot?: string;
+    tempDirs?: string[];
+    posixTmp?: string;
+    home?: string;
+    allow?: string[];
+  },
+): WorkspaceEscapeAudit;
