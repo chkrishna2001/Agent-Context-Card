@@ -26,7 +26,8 @@ Full narrative: `AGENTS.md`, `docs/design-and-evaluation.md`.
 SWE-bench retention-policy comparison, n=1, running: 5 instances
 (`evaluation/benchmarks/retention/manifest.json`) x 4 arms (baseline, openclaw, age-only,
 card) on `air/router-glm-4-7` (router at air.chirravuris.com, key from vault `kaggle-air`
-via `AIR_API_KEY`), one campaign per arm in parallel, output
+via `AIR_API_KEY`) reached over the LAN through `scripts/evaluation/host-proxy.mjs`
+(must be running on 127.0.0.1:8787), one campaign per arm in parallel, output
 `.agent-context-card/e/retention-swe-n1/<instance>/<model>/<arm>/`.
 
 ## Remaining
@@ -63,5 +64,6 @@ all 20 runs.
 - Stubbed old turns (request + reply) made models skip tool calls; reverted (`docs/notes/stubbed-old-turns-2026-10-06.md`).
 - Stale planning constraints ("do not modify files") dominated GPT-5 Nano implementation turns; scope-note did not fix it.
 - Instances were chosen as the five with the largest gemma4 baseline input in the 2026-09 pilot-25 campaign (selection on baseline load, not on card outcome). gemma4 and nemotron router aliases currently fail (provider 402); every GLM run in pilot-25 died at ~2K tokens, so check the first GLM runs before trusting the campaign.
+- The public router URL goes through a Cloudflare Tunnel: requests whose origin takes >100 s to answer get 524, and the runner stops a run at the first provider error. The first launch lost 3 of 4 arms this way (`.agent-context-card/e/retention-swe-n1-invalid-524`, excluded). Node fetch cannot override Host, hence the localhost proxy to Traefik at 192.168.29.96. The alias serves `@cf/zai-org/glm-4.7-flash` (Workers AI); a 32K-token prompt took ~24 s to first byte.
 - The router caches whole responses for requests without temperature > 0; the user reports it is not enabled for this alias. Audit router logs for `PromptCache` hits if repeats look identical.
 - `npm deprecate` was not run (vault `npmtoken` returned 403).

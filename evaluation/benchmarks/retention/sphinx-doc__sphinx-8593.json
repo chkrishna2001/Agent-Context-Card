@@ -82,7 +82,7 @@
       "providers": {
         "air": {
           "api": "openai-completions",
-          "baseUrl": "https://air.chirravuris.com/v1",
+          "baseUrl": "http://127.0.0.1:8787/v1",
           "apiKey": "$AIR_API_KEY",
           "authHeader": true,
           "models": [

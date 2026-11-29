@@ -11,7 +11,7 @@
 //   node scripts/evaluation/derive-retention-configs.mjs \
 //     --manifest evaluation/benchmarks/generated/manifest.json \
 //     --ids sympy__sympy-15976,sphinx-doc__sphinx-8593 \
-//     --output evaluation/benchmarks/retention
+//     --output evaluation/benchmarks/retention [--base-url <url>]
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -39,7 +39,12 @@ export const RETENTION_VARIANTS = [
   { name: "card", extension: true, sessionMode: "continue" },
 ];
 
-export function deriveRetentionConfig(source) {
+// The public URL goes through a Cloudflare Tunnel, which aborts any request
+// whose origin takes over 100 s to answer (524). Runs use host-proxy.mjs on
+// localhost, which reaches the same router over the LAN.
+export const RETENTION_BASE_URL = "http://127.0.0.1:8787/v1";
+
+export function deriveRetentionConfig(source, baseUrl = RETENTION_BASE_URL) {
   return {
     ...source,
     name: `${source.name} (retention policies)`,
@@ -50,7 +55,7 @@ export function deriveRetentionConfig(source) {
         providers: {
           [RETENTION_PROVIDER]: {
             api: "openai-completions",
-            baseUrl: "https://air.chirravuris.com/v1",
+            baseUrl,
             apiKey: "$AIR_API_KEY",
             authHeader: true,
             models: [
@@ -100,7 +105,7 @@ async function main() {
     );
     await writeFile(
       configPath,
-      `${JSON.stringify(deriveRetentionConfig(source), null, 2)}\n`,
+      `${JSON.stringify(deriveRetentionConfig(source, args["base-url"]), null, 2)}\n`,
     );
     derived.push({ ...entry, configPath });
   }
