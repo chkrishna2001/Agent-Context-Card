@@ -2,7 +2,9 @@
 // export: everything a researcher needs to verify token/cost/correctness
 // claims (report.json/md, prediction.json, run.json, turn results, session
 // and turn transcripts), minus the one thing that makes campaign output
-// directories huge - the "w" subdirectory under every run, which is just a
+// directories huge - the "w" subdirectory under every run of campaigns from
+// before 2026-11-29 (newer runs keep their workspace outside the output tree,
+// see workspace.mjs), which is just a
 // full `git clone` of the target repo (django/sympy/sphinx/pylint, already
 // public and reproducible from the SWE-bench instance's base commit, not
 // unique data worth archiving).

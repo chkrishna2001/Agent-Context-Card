@@ -9,12 +9,15 @@ import {
   readdir,
   writeFile,
 } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
   aggregateTurns,
   analyzeSession,
+  auditWorkspaceEscapes,
+  sessionToolCalls,
   analyzeTrace,
   checkContextWindowConfig,
   serverContextSize,
@@ -23,6 +26,10 @@ import {
   summarizeAudits,
   summarizeRepeatedRuns,
 } from "./metrics.mjs";
+import {
+  createIsolatedWorkspace,
+  removeIsolatedWorkspace,
+} from "./workspace.mjs";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = path.resolve(scriptDirectory, "..", "..");
@@ -555,20 +562,71 @@ async function verifyServerContext(check, contextWindow) {
   return { url, nCtx: actual, checkedAt: new Date().toISOString() };
 }
 
+function validLabel(run) {
+  if (run.valid === undefined) return "unaudited";
+  if (run.valid) return "yes";
+  return run.isolation?.writeEscapes ? "NO (write escape)" : "NO (escape)";
+}
+
+function markdownCell(text) {
+  return `\`${String(text).replaceAll("|", "\\|").replaceAll("`", "'")}\``;
+}
+
+// Audits every tool call in the run's Pi session files for paths outside the
+// isolated workspace (metrics.mjs auditWorkspaceEscapes).
+async function auditRunIsolation(sessionDirectory, isolated, allow) {
+  const calls = [];
+  for (const file of await filesBelow(sessionDirectory, ".jsonl"))
+    calls.push(...sessionToolCalls(await readFile(file, "utf8")));
+  return auditWorkspaceEscapes(calls, {
+    workspace: isolated.workspace,
+    runRoot: isolated.root,
+    tempDirs: [isolated.scratch],
+    // Git-bash maps /tmp to the Windows user temp dir.
+    posixTmp: process.platform === "win32" ? isolated.tmpRoot : undefined,
+    home: os.homedir(),
+    allow: Array.isArray(allow) ? allow : [],
+  });
+}
+
 function markdownReport(report) {
   const lines = [
     `# ${report.name}`,
     "",
     `Generated: ${report.generatedAt}`,
     "",
-    "| Variant | Correct | Requests | Provider input | Output | Cache read | Cache write | Cost | Tools | Tool errors | Provider errors | Raw repeats | Same-state repeats | Duration |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Variant | Correct | Valid | Requests | Provider input | Output | Cache read | Cache write | Cost | Tools | Tool errors | Provider errors | Raw repeats | Same-state repeats | Duration |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   ];
   for (const run of report.runs) {
     const metric = run.aggregate;
     lines.push(
-      `| ${run.name} | ${run.correct === undefined ? "ungraded" : run.correct ? "yes" : "no"} | ${metric.providerRequests} | ${metric.usage.providerInput} | ${metric.usage.output} | ${metric.usage.cacheRead} | ${metric.usage.cacheWrite} | $${metric.usage.cost.total.toFixed(6)} | ${metric.toolCalls} | ${metric.toolErrors} | ${metric.providerErrors} | ${metric.duplicateToolCalls} | ${metric.sameStateDuplicateToolCalls} | ${(metric.durationMs / 1000).toFixed(2)}s |`,
+      `| ${run.name} | ${run.correct === undefined ? "ungraded" : run.correct ? "yes" : "no"} | ${validLabel(run)} | ${metric.providerRequests} | ${metric.usage.providerInput} | ${metric.usage.output} | ${metric.usage.cacheRead} | ${metric.usage.cacheWrite} | $${metric.usage.cost.total.toFixed(6)} | ${metric.toolCalls} | ${metric.toolErrors} | ${metric.providerErrors} | ${metric.duplicateToolCalls} | ${metric.sameStateDuplicateToolCalls} | ${(metric.durationMs / 1000).toFixed(2)}s |`,
     );
+  }
+  lines.push(
+    "",
+    "## Workspace isolation",
+    "",
+    `Invalid runs: ${report.invalidRuns ?? "unaudited"}. A run is invalid when any tool call touched a non-allowlisted path outside its workspace.`,
+  );
+  for (const run of report.runs) {
+    if (!run.escapes?.length) continue;
+    lines.push(
+      "",
+      `### ${run.name}: ${run.escapes.length} escape(s), ${run.isolation?.writeEscapes ?? 0} write(s)`,
+      "",
+      `Workspace: \`${run.workspace}\``,
+      "",
+      "| Tool | Write | Resolved path | Argument |",
+      "| --- | --- | --- | --- |",
+    );
+    for (const escape of run.escapes.slice(0, 50))
+      lines.push(
+        `| ${escape.tool} | ${escape.write ? "**WRITE**" : "read"} | \`${escape.resolvedPath}\` | ${markdownCell(escape.argument)} |`,
+      );
+    if (run.escapes.length > 50)
+      lines.push(`| … | | ${run.escapes.length - 50} more in run.json | |`);
   }
   if (report.contextWindow !== undefined) {
     lines.push(
@@ -671,7 +729,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.config)
     throw new Error(
-      "Usage: node scripts/evaluation/run.mjs --config <file> [--model provider/model] [--thinking level] [--output <dir>] [--repeats n] [--variant name] [--repeat-start n]",
+      "Usage: node scripts/evaluation/run.mjs --config <file> [--model provider/model] [--thinking level] [--output <dir>] [--repeats n] [--variant name] [--repeat-start n] [--remove-workspace]",
     );
   const configPath = path.resolve(process.cwd(), args.config);
   const config = JSON.parse(await readFile(configPath, "utf8"));
@@ -726,6 +784,9 @@ async function main() {
     repositoryRoot,
     config.extension ?? "index.ts",
   );
+  const removeWorkspace = Boolean(
+    args["remove-workspace"] ?? config.removeWorkspace,
+  );
   const runs = [];
 
   for (const [variantIndex, variant] of variants.entries()) {
@@ -739,7 +800,13 @@ async function main() {
         outputRoot,
         `r${variantIndex + 1}-${repeat}`,
       );
-      const workspace = path.join(variantRoot, "w");
+      // The agent's workspace lives in a fresh temp root outside the
+      // repository and this output tree (see workspace.mjs); traces,
+      // sessions, the agent dir and reports stay under variantRoot.
+      const isolated = await createIsolatedWorkspace({
+        forbidden: [repositoryRoot, outputRoot],
+      });
+      const workspace = isolated.workspace;
       const sessionDirectory = path.join(variantRoot, "s");
       const agentDirectory =
         config.isolateAgentDirectory || config.agentFiles
@@ -804,6 +871,11 @@ async function main() {
         const childEnvironment = {
           ...process.env,
           PI_TELEMETRY: "0",
+          // Scratch files (Python tempfile, mktemp, Node os.tmpdir) go to
+          // this run's private tmp dir rather than the shared OS temp.
+          TEMP: isolated.scratch,
+          TMP: isolated.scratch,
+          TMPDIR: isolated.scratch,
           // SessionCardStore defaults to ~/.agent-context-card/cards - the
           // real, shared, global profile directory - unless redirected.
           // Without this, every eval run's card snapshots were landing
@@ -917,6 +989,16 @@ async function main() {
         );
       }
       const after = await workspaceSnapshot(workspace);
+      const isolation = await auditRunIsolation(
+        sessionDirectory,
+        isolated,
+        config.escapeAllowlist,
+      );
+      let workspaceRemoved = false;
+      if (removeWorkspace) {
+        await removeIsolatedWorkspace(isolated.root);
+        workspaceRemoved = true;
+      }
       const aggregate = aggregateTurns(turns);
       const assertionsPass = turns.every(
         (turn) =>
@@ -937,6 +1019,11 @@ async function main() {
         sessionMode: variant.sessionMode,
         model,
         workspace,
+        workspaceRoot: isolated.root,
+        workspaceRemoved,
+        valid: isolation.valid,
+        escapes: isolation.escapes,
+        isolation,
         turns,
         aggregate,
         validation,
@@ -1016,6 +1103,7 @@ async function main() {
     serverContext,
     outputRoot,
     benchmark: config.benchmark,
+    invalidRuns: runs.filter((run) => !run.valid).length,
     runs,
     comparisonVariants,
     comparison,
@@ -1027,7 +1115,7 @@ async function main() {
   );
   await writeFile(path.join(outputRoot, "report.md"), markdownReport(report));
   process.stdout.write(`${path.join(outputRoot, "report.md")}\n`);
-  if (runs.some((run) => !run.correct)) process.exitCode = 1;
+  if (runs.some((run) => !run.correct || !run.valid)) process.exitCode = 1;
 }
 
 await main();

@@ -558,3 +558,503 @@ export function serverContextSize(props) {
     props?.default_generation_settings?.n_ctx ?? props?.n_ctx ?? undefined;
   return Number.isInteger(size) ? size : undefined;
 }
+
+// ---------------------------------------------------------------------------
+// Workspace escape audit.
+//
+// A run is only comparable with another if its agent worked inside its own
+// workspace. The 2026-11-29 retention campaign was invalidated because agents
+// `cd`'d upward out of their workspace and explored, edited or `git checkout`'d
+// other concurrently running arms' workspaces, an old campaign's workspace,
+// and the repository root. This audit reads every tool call a run made and
+// reports each path argument that resolves outside the run's workspace.
+//
+// Pure and platform-neutral: all paths are compared in one canonical form,
+// either `c:/lower/cased/drive/path` (Windows `C:\...` and `C:/...`, Git-bash
+// `/c/...`, WSL `/mnt/c/...` and Cygwin `/cygdrive/c/...` all map here;
+// Windows paths are case-insensitive) or a plain POSIX path. It is a static,
+// best-effort reading of shell text: it does not expand variables or globs,
+// and a path that only appears inside a script body (heredoc, `python -c`)
+// counts as a read.
+
+/** Directory-name prefix every isolated run root gets (see run.mjs). */
+export const WORKSPACE_ROOT_PREFIX = "acc-w-";
+
+/**
+ * Paths that may legitimately lie outside a workspace. Entries with
+ * `write: false` only excuse reads; a write to them is still an escape.
+ * Paths inside another run's root (`acc-w-*`) are never excused.
+ */
+export const ESCAPE_ALLOWLIST = [
+  {
+    name: "scratch temp files below /tmp, /var/tmp, the OS temp dir (not the temp dir itself), or the run's own root",
+    read: true,
+    write: true,
+  },
+  {
+    name: "/dev/null, /dev/stdin, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /proc/self/*",
+    read: true,
+    write: true,
+  },
+  {
+    name: "Python installs: site-packages, dist-packages, lib/pythonX.Y, pythoncore-*/Python3NN dirs, python executables",
+    read: true,
+    write: false,
+  },
+  {
+    name: "system executables: /bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin",
+    read: true,
+    write: false,
+  },
+];
+
+// A bare POSIX-looking token is only treated as a filesystem path when its
+// first segment is a real filesystem root (or a Git-bash/WSL drive letter);
+// otherwise strings like "/api/v1/" in a grep pattern or a regex would
+// invalidate runs.
+const POSIX_ROOTS = new Set([
+  "bin",
+  "boot",
+  "cygdrive",
+  "data",
+  "dev",
+  "etc",
+  "home",
+  "lib",
+  "lib64",
+  "media",
+  "mnt",
+  "opt",
+  "private",
+  "proc",
+  "repo",
+  "root",
+  "run",
+  "sbin",
+  "srv",
+  "sys",
+  "testbed",
+  "tmp",
+  "Users",
+  "usr",
+  "var",
+  "Volumes",
+  "workspace",
+]);
+
+function normalizeRest(rest) {
+  const out = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return `/${out.join("/")}`;
+}
+
+/**
+ * Canonicalizes an absolute path in any supported form; undefined for a
+ * relative path.
+ */
+export function canonicalPath(value) {
+  const text = String(value).trim().replaceAll("\\", "/");
+  const drive =
+    /^([A-Za-z]):(\/.*)?$/.exec(text) ??
+    /^\/(?:mnt\/|cygdrive\/)?([A-Za-z])(\/.*)?$/.exec(text);
+  if (drive)
+    return `${drive[1]}:${normalizeRest(drive[2] ?? "/")}`.toLowerCase();
+  if (text.startsWith("/")) return normalizeRest(text);
+  return undefined;
+}
+
+function joinCanonical(base, relative) {
+  const rel = relative.replaceAll("\\", "/");
+  const drive = /^([a-z]:)(\/.*)$/.exec(base);
+  if (drive)
+    return `${drive[1]}${normalizeRest(`${drive[2]}/${rel}`)}`.toLowerCase();
+  return normalizeRest(`${base}/${rel}`);
+}
+
+function within(candidate, root, strict = false) {
+  if (!root) return false;
+  if (candidate === root) return !strict;
+  return candidate.startsWith(root.endsWith("/") ? root : `${root}/`);
+}
+
+const ABSOLUTE_PATH_PATTERN =
+  /(?<![\w.~\-/:$])(?:[A-Za-z]:[\\/][^\s'"`;|&<>(){},]{2,}|\/[A-Za-z0-9._~-][^\s'"`;|&<>(){},:]*)/g;
+
+function absoluteCandidates(text) {
+  const found = [];
+  for (const match of String(text).matchAll(ABSOLUTE_PATH_PATTERN)) {
+    const raw = match[0].replace(/[.,]+$/, "");
+    if (/^[A-Za-z]:/.test(raw)) {
+      found.push(raw);
+      continue;
+    }
+    const first = raw.slice(1).split("/")[0];
+    if (/^[A-Za-z]$/.test(first) || POSIX_ROOTS.has(first)) found.push(raw);
+  }
+  return found;
+}
+
+function shellTokens(segment) {
+  const tokens = [];
+  for (const match of segment.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g))
+    tokens.push({
+      value: match[1] ?? match[2] ?? match[3],
+      quoted: match[3] === undefined,
+    });
+  return tokens;
+}
+
+// Removes heredoc bodies so their contents (usually Python or patch text)
+// are not parsed as shell commands; returns the shell text and the bodies.
+function splitHeredocs(command) {
+  const shell = [];
+  const bodies = [];
+  let delimiter;
+  let body = [];
+  for (const line of String(command).split(/\r?\n/)) {
+    if (delimiter !== undefined) {
+      if (line.trim() === delimiter) {
+        bodies.push(body.join("\n"));
+        body = [];
+        delimiter = undefined;
+      } else body.push(line);
+      continue;
+    }
+    shell.push(line);
+    const match = /<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/.exec(line);
+    if (match) delimiter = match[2];
+  }
+  if (body.length > 0) bodies.push(body.join("\n"));
+  return { shell: shell.join("\n"), bodies };
+}
+
+const WRITE_COMMANDS = new Set([
+  "chmod",
+  "chown",
+  "install",
+  "ln",
+  "mkdir",
+  "mv",
+  "patch",
+  "rm",
+  "rmdir",
+  "tee",
+  "touch",
+  "truncate",
+  "unlink",
+]);
+const LAST_ARG_WRITE_COMMANDS = new Set(["cp", "rsync", "scp"]);
+const GIT_WRITE_SUBCOMMANDS = new Set([
+  "add",
+  "am",
+  "apply",
+  "checkout",
+  "cherry-pick",
+  "clean",
+  "clone",
+  "commit",
+  "init",
+  "merge",
+  "mv",
+  "pull",
+  "rebase",
+  "reset",
+  "restore",
+  "revert",
+  "rm",
+  "stash",
+  "switch",
+  "worktree",
+]);
+const COMMAND_PREFIXES = new Set([
+  "builtin",
+  "command",
+  "env",
+  "exec",
+  "nohup",
+  "sudo",
+  "time",
+]);
+
+function looksLikePath(value) {
+  return (
+    value.length > 0 &&
+    !value.startsWith("-") &&
+    !/^[a-z][a-z0-9+.-]*:\/\//i.test(value) &&
+    !/^\w+=/.test(value) &&
+    !/[$<>]/.test(value)
+  );
+}
+
+function hasParentSegment(value) {
+  return /(^|[\\/])\.\.([\\/]|$)/.test(value);
+}
+
+/** Extracts assistant tool calls from a Pi session JSONL file's text. */
+export function sessionToolCalls(text) {
+  const calls = [];
+  for (const entry of parseJsonLines(text).records) {
+    const message = entry?.message;
+    if (entry?.type !== "message" || message?.role !== "assistant") continue;
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content)
+      if (part?.type === "toolCall")
+        calls.push({
+          id: part.id,
+          name: String(part.name ?? ""),
+          arguments:
+            part.arguments && typeof part.arguments === "object"
+              ? part.arguments
+              : {},
+        });
+  }
+  return calls;
+}
+
+const PATH_ARGUMENT_KEYS = [
+  "path",
+  "filePath",
+  "file_path",
+  "file",
+  "directory",
+  "dir",
+  "cwd",
+  "target",
+  "destination",
+];
+const WRITE_TOOLS = new Set(["apply_patch", "edit", "multiedit", "write"]);
+
+function excerpt(text, limit = 200) {
+  const flat = String(text).replace(/\s+/g, " ").trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+/**
+ * Audits tool calls for path arguments that leave the run's workspace.
+ *
+ * options.workspace  absolute workspace path (required); bash and file tools
+ *                    start there
+ * options.runRoot    the run's private root holding the workspace and its
+ *                    scratch dir (default: the workspace's parent)
+ * options.tempDirs   extra scratch directories (e.g. os.tmpdir())
+ * options.posixTmp   what a POSIX `/tmp` maps to (Git-bash maps it to the
+ *                    Windows %TEMP%), so `/tmp/acc-w-<other run>` is caught
+ * options.home       what `~` expands to (default: an outside marker)
+ * options.allow      extra allowlist regex sources, tested on canonical paths
+ */
+export function auditWorkspaceEscapes(toolCalls, options = {}) {
+  const workspace = canonicalPath(options.workspace ?? "");
+  if (!workspace)
+    throw new Error("auditWorkspaceEscapes needs an absolute workspace path");
+  const runRoot = options.runRoot
+    ? canonicalPath(options.runRoot)
+    : joinCanonical(workspace, "..");
+  const posixTmp = options.posixTmp
+    ? canonicalPath(options.posixTmp)
+    : undefined;
+  const home = options.home ? canonicalPath(options.home) : "/~home";
+  const tempDirs = ["/tmp", "/var/tmp", posixTmp, ...(options.tempDirs ?? [])]
+    .map((directory) => (directory ? canonicalPath(directory) : undefined))
+    .filter(Boolean);
+  const extraAllow = (options.allow ?? []).map(
+    (source) => new RegExp(source, "i"),
+  );
+
+  const translate = (canonical) =>
+    posixTmp && within(canonical, "/tmp")
+      ? joinCanonical(posixTmp, canonical.slice("/tmp".length))
+      : canonical;
+
+  function allowed(canonical, write) {
+    if (within(canonical, workspace) || within(canonical, runRoot)) return true;
+    if (
+      canonical
+        .split("/")
+        .some((part) => part.toLowerCase().startsWith(WORKSPACE_ROOT_PREFIX))
+    )
+      return false;
+    if (extraAllow.some((pattern) => pattern.test(canonical))) return true;
+    // Scratch space: anything strictly below a temp dir. The temp dir itself
+    // is not scratch: other runs' roots live there, so `cd /tmp && grep -r .`
+    // would read them. Globs that cross a directory level (`/tmp/*/repo`)
+    // or any glob write could likewise reach other runs.
+    if (
+      tempDirs.some((directory) => within(canonical, directory, true)) &&
+      !/[*?[][^/]*\//.test(canonical) &&
+      !(write && /[*?[]/.test(canonical))
+    )
+      return true;
+    if (
+      /^\/dev\/(null|stdin|stdout|stderr|tty|fd\/\d+)$/.test(canonical) ||
+      canonical.startsWith("/proc/self/")
+    )
+      return true;
+    if (write) return false;
+    return (
+      /\/(site|dist)-packages(\/|$)/i.test(canonical) ||
+      /\/lib(64)?\/python\d+(\.\d+)*(\/|$)/i.test(canonical) ||
+      /\/(pythoncore-[^/]+|python3\d*)(\/|$)/i.test(canonical) ||
+      /\/python(\d+(\.\d+)*)?(\.exe)?$/i.test(canonical) ||
+      /^\/(usr\/(local\/)?)?s?bin(\/|$)/.test(canonical)
+    );
+  }
+
+  function resolve(raw, cwd) {
+    const value = raw.trim();
+    if (value === "~" || value.startsWith("~/"))
+      return joinCanonical(home, value.slice(2));
+    const absolute = canonicalPath(value);
+    if (absolute) return translate(absolute);
+    return joinCanonical(cwd, value);
+  }
+
+  const escapes = [];
+  for (const call of toolCalls ?? []) {
+    const tool = String(call.name ?? "").toLowerCase();
+    const args = call.arguments ?? {};
+    const seen = new Set();
+    const record = (argument, resolvedPath, write) => {
+      if (allowed(resolvedPath, write)) return;
+      const key = `${resolvedPath}\u0000${write}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      escapes.push({
+        tool,
+        toolCallId: call.id,
+        argument: excerpt(argument),
+        resolvedPath,
+        write,
+      });
+    };
+
+    if (tool === "bash" && typeof args.command === "string") {
+      auditCommand(args.command, workspace, resolve, record);
+      continue;
+    }
+    for (const key of PATH_ARGUMENT_KEYS) {
+      const value = args[key];
+      if (typeof value !== "string" || !value.trim()) continue;
+      record(value, resolve(value, workspace), WRITE_TOOLS.has(tool));
+    }
+    // apply_patch-style tools carry their targets inside the patch text.
+    for (const key of ["patch", "input"]) {
+      if (typeof args[key] !== "string") continue;
+      for (const match of args[key].matchAll(
+        /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm,
+      ))
+        record(match[1], resolve(match[1], workspace), true);
+    }
+  }
+  return {
+    toolCallsAudited: (toolCalls ?? []).length,
+    escapes,
+    writeEscapes: escapes.filter((escape) => escape.write).length,
+    valid: escapes.length === 0,
+  };
+}
+
+function auditCommand(command, workspace, resolve, record) {
+  const { shell, bodies } = splitHeredocs(command);
+  // Pi runs every bash call in the session cwd, so each call starts in the
+  // workspace and only its own `cd`s move it.
+  let cwd = workspace;
+  const outside = () => !within(cwd, workspace);
+
+  for (const segment of shell.split(/&&|\|\||[;|\n]/)) {
+    const tokens = shellTokens(segment);
+    if (tokens.length === 0) continue;
+    let commandIndex = 0;
+    while (
+      commandIndex < tokens.length &&
+      (COMMAND_PREFIXES.has(tokens[commandIndex].value) ||
+        /^\w+=/.test(tokens[commandIndex].value))
+    )
+      commandIndex++;
+    const name = (tokens[commandIndex]?.value ?? "").replace(/^.*[\\/]/, "");
+    const args = tokens.slice(commandIndex + 1);
+
+    // Redirect targets are writes regardless of the command.
+    const redirectTargets = new Set();
+    tokens.forEach((token, index) => {
+      if (token.quoted) return;
+      if (/^(?:\d|&)?>>?$/.test(token.value)) redirectTargets.add(index + 1);
+      else if (/^(?:\d|&)?>>?[^&>]/.test(token.value))
+        redirectTargets.add(index);
+    });
+
+    if (name === "cd" || name === "pushd") {
+      const target = args.find((token) => looksLikePath(token.value));
+      if (target || args.length === 0) {
+        cwd = resolve(target ? target.value : "~", cwd);
+        record(segment, cwd, false);
+      }
+      continue;
+    }
+
+    let gitWrite = false;
+    let gitDirectory = cwd;
+    let gitSubcommand;
+    if (name === "git")
+      for (let index = 0; index < args.length; index++) {
+        const value = args[index].value;
+        if (value === "-C" && args[index + 1]) {
+          gitDirectory = resolve(args[index + 1].value, gitDirectory);
+          index++;
+        } else if (!value.startsWith("-")) {
+          gitSubcommand = args[index];
+          gitWrite = GIT_WRITE_SUBCOMMANDS.has(value);
+          break;
+        }
+      }
+    // A git write acts on the repository it runs in, even with no path.
+    if (gitWrite) record(segment, gitDirectory, true);
+
+    const inPlace =
+      (name === "sed" || name === "perl") &&
+      args.some((token) => /^-[a-zA-Z]*i/.test(token.value));
+    const allArgsWrite = WRITE_COMMANDS.has(name) || inPlace || gitWrite;
+    const lastPathArg = LAST_ARG_WRITE_COMMANDS.has(name)
+      ? args
+          .filter(
+            (token, offset) =>
+              !redirectTargets.has(commandIndex + 1 + offset) &&
+              looksLikePath(token.value),
+          )
+          .at(-1)
+      : undefined;
+
+    tokens.forEach((token, index) => {
+      if (token === gitSubcommand) return;
+      const isRedirect = redirectTargets.has(index);
+      const value = isRedirect
+        ? token.value.replace(/^(?:\d|&)?>>?/, "")
+        : token.value;
+      const write =
+        isRedirect ||
+        (index > commandIndex && (allArgsWrite || token === lastPathArg));
+      // Absolute paths anywhere in the token, including inside a quoted
+      // `python -c` string (a path embedded in a script counts as a read).
+      for (const candidate of absoluteCandidates(value))
+        record(segment, resolve(candidate, cwd), write && candidate === value);
+      // A bare `~` is home only for `cd` (handled above); elsewhere it is
+      // usually an awk or regex operator.
+      if (value.startsWith("~/")) {
+        record(segment, resolve(value, cwd), write);
+        return;
+      }
+      if (token.quoted || !looksLikePath(value) || canonicalPath(value)) return;
+      // Relative paths: `..`-bearing ones always; plain ones only for writes
+      // once the shell has already left the workspace (reads there are
+      // already covered by the recorded `cd`).
+      if (hasParentSegment(value) || (write && outside()))
+        record(segment, resolve(value, cwd), write);
+    });
+  }
+  for (const body of bodies)
+    for (const candidate of absoluteCandidates(body))
+      record(body, resolve(candidate, workspace), false);
+}
