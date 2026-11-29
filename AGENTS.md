@@ -127,9 +127,21 @@ The card derives verified changes, validations, and unresolved failures from too
 
 Projection audits are Pi custom session entries and must never enter model-visible context.
 
-### No model-facing tools
+### Model-facing steering (and the passive mode)
 
-The passive Pi adapter registers zero tools. A future change that registers a tool changes the product hypothesis and requires a new controlled A/B gate.
+This section used to say the adapter registers zero tools. That stopped being true on
+2026-08-06: by default (`--context-card-steering on`) the adapter registers an
+`update_card` tool, can force it via `tool_choice`, injects a progress nudge after a
+no-mutation streak and an "act, don't just describe" push before turns, and blocks or
+annotates repeated reads. The September SWE-bench pilots ran with this steering; the July
+four-turn and ten-session proofs predate it. In the 2026-11-29 GLM-4.7 run the steering,
+not projection, cost the card two instances (a nudge during a "Do not modify files"
+planning turn produced edits or a non-plan).
+
+`--context-card-steering off` is the passive, projection-only mode that tests the original
+thesis: no tool, no `tool_choice`, no injected messages, no blocked calls; projection is
+unchanged and each audit entry records `steeringMode`. Any claim about the card must say
+which mode produced it.
 
 ## Repository boundaries
 

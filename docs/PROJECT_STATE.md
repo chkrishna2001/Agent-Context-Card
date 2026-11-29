@@ -1,6 +1,6 @@
 # Project state
 
-Last updated 2026-11-29 by SWE-bench retention comparison launch.
+Last updated 2026-11-29 by passive-mode and workspace-isolation merge.
 
 ## Purpose & shape
 
@@ -18,17 +18,19 @@ Full narrative: `AGENTS.md`, `docs/design-and-evaluation.md`.
 - A/B harness with wire-verified provider settings, SWE-bench pilot tooling, evidence ledger.
 - Harness small-window support: `contextWindow` + `agentFiles` (models.json/settings.json written into an isolated Pi agent dir), preflight that refuses mismatched window/reserve, optional llama.cpp `serverContextCheck` (`GET /props` n_ctx), compactions by reason, failed compactions, near-window requests.
 - Comparison arms: `scripts/evaluation/arms/openclaw-pruning.ts` reimplements OpenClaw's documented client-side tool-result pruning (`openclaw` mode) plus a pure keep-last-3-assistant-turns rule (`age-only`); variants select it with `extensionPath`. Config `evaluation/configs/pi-ten-turn-retention-policies.json`: baseline / openclaw / age-only / card on kimi at a declared 16K window.
+- `--context-card-steering off`: passive, projection-only card (no tool, nudges, forced tool_choice or blocks); default `on` keeps the steering. Variants select it with `extensionFlags`.
+- Eval runs work in a fresh temp workspace outside the repo (`scripts/evaluation/workspace.mjs`); each run is audited for tool calls touching paths outside it and marked `valid: false` if so (`metrics.mjs`), counted in campaign summaries.
 - Measured: lower raw input, tool calls and errors across several models (see AGENTS.md).
 - Measured: effective cost higher than baseline on caching providers when turns run back to back (`docs/notes/prompt-cache-effect-2026-10-05.md`).
 
 ## In progress
 
-SWE-bench retention-policy comparison, n=1, running: 5 instances
-(`evaluation/benchmarks/retention/manifest.json`) x 4 arms (baseline, openclaw, age-only,
-card) on `air/router-glm-4-7` (router at air.chirravuris.com, key from vault `kaggle-air`
-via `AIR_API_KEY`) reached over the LAN through `scripts/evaluation/host-proxy.mjs`
-(must be running on 127.0.0.1:8787), one campaign per arm in parallel, output
-`.agent-context-card/e/retention-swe-n1/<instance>/<model>/<arm>/`.
+SWE-bench retention-policy comparison, n=1, 5 instances x 4 arms on `air/router-glm-4-7`
+(output `.agent-context-card/e/retention-swe-n1/`). All 20 runs finished and were graded,
+but the run is **contaminated and not claimable**: agents escaped their workspaces (see
+gotchas). Raw figures, for the record only: resolved baseline 3/5, card 1/5, age-only 1/5,
+openclaw 1/5; provider input baseline 15.03M, openclaw 11.93M, age-only 6.66M, card 6.08M.
+Must be rerun with isolated workspaces before any claim.
 
 ## Remaining
 
@@ -40,17 +42,18 @@ via `AIR_API_KEY`) reached over the LAN through `scripts/evaluation/host-proxy.m
 
 ## Last session
 
-Added `derive-retention-configs.mjs` (four-arm configs from generated SWE-bench configs),
-per-config variant counts and `--variant` in `run-campaign.mjs`, and redacted a router
-API key that had been committed in `docs/plans/swebench-pilot-campaign.md` (still in git
-history; needs rotation). `bun test` 189/189, tsc and eslint clean. Launched the n=1
-comparison.
+Ran and graded the four-arm SWE-bench n=1 (excluded: workspace escapes). Trace diff of
+xarray-4094 and sympy-15875 (baseline resolved, card did not) showed the card's
+model-facing steering caused both losses. Merged the passive steering flag (`1a4f6ef`)
+and workspace isolation plus escape audit (`e3dcd78`); combined `bun test` 210/210, tsc
+and eslint clean. Not yet exercised against a real provider.
 
 ## Next task
 
-When all four arm campaigns finish: grade each patch, then tabulate per instance and arm.
-Done when a results table (resolution, input, requests, compactions, duration) exists for
-all 20 runs.
+Clean rerun (own session): baseline vs passive card on `air/router-glm-4-7`, 10 SWE-bench
+instances x n=3, preregistered non-inferiority margin. Done when every run's escape audit is
+clean, all patches are graded, and a paired table (resolution, provider input, requests,
+duration) exists.
 
 ## Decisions & gotchas
 
@@ -66,4 +69,5 @@ all 20 runs.
 - Instances were chosen as the five with the largest gemma4 baseline input in the 2026-09 pilot-25 campaign (selection on baseline load, not on card outcome). gemma4 and nemotron router aliases currently fail (provider 402); every GLM run in pilot-25 died at ~2K tokens, so check the first GLM runs before trusting the campaign.
 - The public router URL goes through a Cloudflare Tunnel: requests whose origin takes >100 s to answer get 524, and the runner stops a run at the first provider error. The first launch lost 3 of 4 arms this way (`.agent-context-card/e/retention-swe-n1-invalid-524`, excluded). Node fetch cannot override Host, hence the localhost proxy to Traefik at 192.168.29.96. The alias serves `@cf/zai-org/glm-4.7-flash` (Workers AI); a 32K-token prompt took ~24 s to first byte.
 - The router caches whole responses for requests without temperature > 0; the user reports it is not enabled for this alias. Audit router logs for `PromptCache` hits if repeats look identical.
+- Workspace escapes (2026-11-29): run workspaces live under `.agent-context-card/e/` inside the repo, so agents `cd` upward and find siblings. Seen: baseline sphinx-8593 ran all its bash in age-only's concurrent workspace; openclaw sympy-15976 worked and edited in an old pilot-25 workspace (`git checkout` there), hence its empty patch; age-only xarray-4094 `git clone`d xarray into the repo root (`xarray/`, untracked). Audit every campaign for foreign paths before grading counts.
 - `npm deprecate` was not run (vault `npmtoken` returned 403).
