@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import {
   aggregateTurns,
@@ -21,6 +22,7 @@ import {
   summarizeOfficialReport,
 } from "../scripts/evaluation/swebench.mjs";
 import {
+  createIsolatedShell,
   createIsolatedWorkspace,
   removeIsolatedWorkspace,
 } from "../scripts/evaluation/workspace.mjs";
@@ -1093,6 +1095,49 @@ describe("isolated workspace placement", () => {
     }
     expect(existsSync(isolated.root)).toBe(false);
   });
+
+  // Needs a user-owned Git base copy (created once by the harness; 372 MB);
+  // skipped where there is none rather than copying it from a test.
+  const gitBase =
+    process.env.ACC_EVAL_GIT_BASE ??
+    path.join(repositoryRoot, ".agent-context-card", "git-eval-base");
+  test.skipIf(
+    process.platform !== "win32" ||
+      !existsSync(path.join(gitBase, "bin", "bash.exe")),
+  )(
+    "gives each run a Git Bash whose /tmp is its own tmp dir",
+    async () => {
+      const runs = [
+        await createIsolatedWorkspace(),
+        await createIsolatedWorkspace(),
+      ];
+      try {
+        for (const isolated of runs) {
+          const bash = await createIsolatedShell({
+            root: isolated.root,
+            base: gitBase,
+          });
+          // Same env shape as run.mjs gives the Pi child.
+          const result = spawnSync(bash, ["-c", "cd /tmp && pwd -W"], {
+            env: {
+              ...process.env,
+              TEMP: isolated.scratch,
+              TMP: isolated.scratch,
+              TMPDIR: isolated.scratch,
+            },
+            encoding: "utf8",
+          });
+          expect(path.resolve(result.stdout.trim())).toBe(
+            path.resolve(isolated.scratch),
+          );
+        }
+      } finally {
+        for (const isolated of runs)
+          await removeIsolatedWorkspace(isolated.root);
+      }
+    },
+    60_000,
+  );
 
   test("refuses a temp root inside a forbidden directory", async () => {
     await expect(

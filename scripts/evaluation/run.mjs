@@ -27,6 +27,7 @@ import {
   summarizeRepeatedRuns,
 } from "./metrics.mjs";
 import {
+  createIsolatedShell,
   createIsolatedWorkspace,
   removeIsolatedWorkspace,
 } from "./workspace.mjs";
@@ -816,7 +817,24 @@ async function main() {
       await mkdir(traceDirectory, { recursive: true });
       await mkdir(sessionDirectory, { recursive: true });
       if (agentDirectory) await mkdir(agentDirectory, { recursive: true });
-      for (const [file, content] of Object.entries(config.agentFiles ?? {}))
+      const agentFiles = { ...config.agentFiles };
+      // Give Pi a private Git Bash whose /tmp is this run's tmp/ (see
+      // createIsolatedShell). Needs the isolated agent dir for shellPath.
+      if (process.platform === "win32" && agentDirectory)
+        agentFiles["settings.json"] = {
+          ...agentFiles["settings.json"],
+          shellPath: await createIsolatedShell({
+            root: isolated.root,
+            base:
+              process.env.ACC_EVAL_GIT_BASE ??
+              path.join(repositoryRoot, ".agent-context-card", "git-eval-base"),
+          }),
+        };
+      else if (process.platform === "win32")
+        console.warn(
+          "No isolated agent dir: Git Bash /tmp is the shared user %TEMP% for this run",
+        );
+      for (const [file, content] of Object.entries(agentFiles))
         await writeFile(
           path.join(agentDirectory, file),
           `${JSON.stringify(content, null, 2)}

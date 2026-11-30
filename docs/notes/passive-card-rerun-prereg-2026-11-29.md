@@ -71,3 +71,32 @@ where both runs are valid.
 ## Fixed during the run
 
 No change to `src/` card policy or to the configs once the campaign starts.
+
+## Deviations (added after launch)
+
+### 2026-11-30: private Git Bash `/tmp` per run (harness safety fix)
+
+At 2026-11-30 12:58:33 UTC the card-passive agent in sympy\_\_sympy-15875 r3
+ran `rm -rf /tmp/*`. In Git Bash `/tmp` was the user's `%TEMP%`, which also
+holds every run root, so unlocked files there were deleted, including parts
+of the concurrent baseline sympy\_\_sympy-15875 r2 run (12:55-13:15 UTC).
+Setting TEMP/TMP/TMPDIR for the Pi child did not help, because MSYS shares
+one mount table per Git install across all of a login session's processes.
+From the next resume on, each run gets a hard-linked private Git copy (Pi
+`shellPath` in the isolated agent dir) whose `/tmp` is the run's own `tmp/`
+(`createIsolatedShell` in `scripts/evaluation/workspace.mjs`, with a test).
+This applies to both arms equally. It does not change card policy or the
+escape audit; the audit still maps `/tmp` to `%TEMP%`, so `cd /tmp` keeps
+being flagged as a read-only escape.
+
+Handling: runs finished before the fix keep their results. Card sympy-15875
+r3 stays in as an invalid card-arm outcome. Baseline sympy-15875 r2 is
+infrastructure-contaminated (not flagged by the audit, which only sees its
+own tool calls), so it is rerun as a recovery run, and both are reported.
+
+### Provider outages
+
+The router alias lost its provider target twice (2026-11-29 ~12:40 UTC and
+2026-11-30 ~14:00 UTC; Pi saw HTTP 406). Runs that hit it were moved to
+`_outage/` and `_outage2/` and rerun whole (or by `--repeat-start` for single
+repeats). The original attempts are listed in the results note.
