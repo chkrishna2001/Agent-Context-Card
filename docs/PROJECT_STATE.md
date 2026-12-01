@@ -1,6 +1,6 @@
 # Project state
 
-Last updated 2026-11-29 by passive-mode and workspace-isolation merge.
+Last updated 2026-12-01 by eval-output disk cleanup.
 
 ## Purpose & shape
 
@@ -42,11 +42,11 @@ Must be rerun with isolated workspaces before any claim.
 
 ## Last session
 
-Ran and graded the four-arm SWE-bench n=1 (excluded: workspace escapes). Trace diff of
-xarray-4094 and sympy-15875 (baseline resolved, card did not) showed the card's
-model-facing steering caused both losses. Merged the passive steering flag (`1a4f6ef`)
-and workspace isolation plus escape audit (`e3dcd78`); combined `bun test` 210/210, tsc
-and eslint clean. Not yet exercised against a real provider.
+Disk cleanup: `.agent-context-card/` was ~230 GB, almost all kept per-run `w/` workspace
+clones. Deleted 623 of 624 `w/` dirs under `e/`; the folder is now ~10.6 GB. One 2 KB file
+in pilot-25 matplotlib-24570 llama r1-3 `w/.gitignore` has an unreadable ACL and remains.
+No code changed. Previous session: merged the passive steering flag (`1a4f6ef`) and
+workspace isolation plus escape audit (`e3dcd78`), not yet exercised against a real provider.
 
 ## Next task
 
@@ -70,4 +70,5 @@ duration) exists.
 - The public router URL goes through a Cloudflare Tunnel: requests whose origin takes >100 s to answer get 524, and the runner stops a run at the first provider error. The first launch lost 3 of 4 arms this way (`.agent-context-card/e/retention-swe-n1-invalid-524`, excluded). Node fetch cannot override Host, hence the localhost proxy to Traefik at 192.168.29.96. The alias serves `@cf/zai-org/glm-4.7-flash` (Workers AI); a 32K-token prompt took ~24 s to first byte.
 - The router caches whole responses for requests without temperature > 0; the user reports it is not enabled for this alias. Audit router logs for `PromptCache` hits if repeats look identical.
 - Workspace escapes (2026-11-29): run workspaces live under `.agent-context-card/e/` inside the repo, so agents `cd` upward and find siblings. Seen: baseline sphinx-8593 ran all its bash in age-only's concurrent workspace; openclaw sympy-15976 worked and edited in an old pilot-25 workspace (`git checkout` there), hence its empty patch; age-only xarray-4094 `git clone`d xarray into the repo root (`xarray/`, untracked). Audit every campaign for foreign paths before grading counts.
+- Disk: `run.mjs` clones each run's workspace with `git clone --no-hardlinks` from `git-cache/`, so every run holds a full `.git` (~300 MB for astropy/django/sympy), and workspaces are kept unless `--remove-workspace`. Pre-2026-11-29 campaigns grew `.agent-context-card/` to ~230 GB (pilot-25 alone 163 GB); their `w/` dirs were deleted 2026-12-01, so those runs can no longer be re-graded from files (reports, traces, predictions and grades remain). New runs keep workspaces in `%TEMP%\acc-w-*`; pass `--remove-workspace` on large campaigns.
 - `npm deprecate` was not run (vault `npmtoken` returned 403).
