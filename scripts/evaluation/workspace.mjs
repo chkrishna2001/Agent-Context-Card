@@ -90,6 +90,15 @@ export function defaultGitInstall() {
   return path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git");
 }
 
+/** Copies `install` to `base` unless `base` already holds a Git Bash. */
+export async function ensureGitBase({ base, install = defaultGitInstall() }) {
+  try {
+    await access(path.join(base, "bin", "bash.exe"));
+  } catch {
+    await cp(install, base, { recursive: true });
+  }
+}
+
 /**
  * Creates `<root>/git`, a hard-linked copy of `base` (created from `install`
  * on first use), and returns its bash.exe. `base` must be on the same volume
@@ -100,11 +109,7 @@ export async function createIsolatedShell({
   base,
   install = defaultGitInstall(),
 }) {
-  try {
-    await access(path.join(base, "bin", "bash.exe"));
-  } catch {
-    await cp(install, base, { recursive: true });
-  }
+  await ensureGitBase({ base, install });
   const copy = path.join(root, "git");
   await linkTree(base, copy);
   return path.join(copy, "bin", "bash.exe");

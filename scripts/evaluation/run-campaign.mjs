@@ -121,6 +121,8 @@ function runOne(configPath, model, outputDir, repeats, variant) {
 // is common and expected (a genuinely hard SWE-bench instance, a transient
 // network blip) and must not halt the whole campaign.
 const CONSECUTIVE_BAD_STOP_THRESHOLD = 2;
+// Same value as run.mjs HALT_EXIT_CODE.
+const RUN_HALT_EXIT_CODE = 3;
 const HIGH_ERROR_RATE_THRESHOLD = 0.5;
 
 function isolationSummary(summary) {
@@ -220,6 +222,21 @@ async function main() {
         repeats,
         variant,
       );
+      // run.mjs's halt code: it refused to start (shared Python/Git trees
+      // differ from their reference hashes) or stopped on a live write
+      // escape / a shared-tree change after a run. Every later run would
+      // share the damaged environment, so the whole campaign stops.
+      if (exitCode === RUN_HALT_EXIT_CODE) {
+        await countIsolation(reportPath, `${instance.id} / ${model}`).catch(
+          () => undefined,
+        );
+        console.error(
+          `\nHALTED: run.mjs stopped on an integrity or write-escape guard in ${instance.id} / ${model}. ` +
+            `Repair the shared environment (see ${outputDir}) before resuming.`,
+        );
+        process.exitCode = RUN_HALT_EXIT_CODE;
+        return;
+      }
       const done = await reportLooksDone(reportPath, expectedRunCount);
 
       if (!done) {

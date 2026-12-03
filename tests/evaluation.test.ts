@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import {
   aggregateTurns,
@@ -8,6 +19,7 @@ import {
   analyzeTrace,
   auditWorkspaceEscapes,
   canonicalPath,
+  createLiveEscapeMonitor,
   sessionToolCalls,
   checkContextWindowConfig,
   parseJsonLines,
@@ -21,6 +33,10 @@ import {
   sanitizePatch,
   summarizeOfficialReport,
 } from "../scripts/evaluation/swebench.mjs";
+import {
+  createIntegrityGate,
+  parseRecord,
+} from "../scripts/evaluation/integrity.mjs";
 import {
   createIsolatedShell,
   createIsolatedWorkspace,
@@ -1146,5 +1162,241 @@ describe("isolated workspace placement", () => {
         forbidden: [repositoryRoot],
       }),
     ).rejects.toThrow(/overlaps/);
+  });
+});
+
+describe("live write-escape monitor", () => {
+  const root = path.resolve(path.sep, "runs", "acc-w-live");
+  const workspace = path.join(root, "repo");
+  const scratch = path.join(root, "tmp");
+  const monitor = createLiveEscapeMonitor({
+    workspace,
+    runRoot: root,
+    tempDirs: [scratch],
+    posixTmp: scratch,
+    home: path.resolve(path.sep, "home", "user"),
+  });
+  const start = (toolName: string, args: Record<string, unknown>) =>
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "call-1",
+      toolName,
+      args,
+    });
+
+  test("flags a cp into the global site-packages as it starts", () => {
+    const escape = monitor.observe(
+      start("bash", {
+        command:
+          "cp lib/matplotlib/offsetbox.py /c/Users/u/AppData/Local/Python/pythoncore-3.14-64/Lib/site-packages/matplotlib/offsetbox.py",
+      }),
+    );
+    expect(escape).toMatchObject({ tool: "bash", write: true });
+    expect(escape?.resolvedPath).toContain("site-packages/matplotlib");
+  });
+
+  test("flags write tools outside the run root", () => {
+    expect(
+      monitor.observe(
+        start("write", { path: "/c/Users/u/notes.txt", content: "x" }),
+      )?.write,
+    ).toBe(true);
+  });
+
+  test("ignores reads, writes inside the run, the private /tmp and other events", () => {
+    expect(
+      monitor.observe(
+        start("bash", {
+          command: "ls /c/Users/u/AppData/Local/Python/pythoncore-3.14-64",
+        }),
+      ),
+    ).toBeUndefined();
+    expect(
+      monitor.observe(start("write", { path: "a.py", content: "x" })),
+    ).toBeUndefined();
+    expect(
+      monitor.observe(start("bash", { command: "cd /tmp && git init demo" })),
+    ).toBeUndefined();
+    expect(
+      monitor.observe(
+        JSON.stringify({ type: "tool_execution_end", toolName: "bash" }),
+      ),
+    ).toBeUndefined();
+    expect(monitor.observe("not json tool_execution_start")).toBeUndefined();
+  });
+});
+
+describe("shared-environment integrity gate", () => {
+  const record = (text: string) =>
+    createHash("sha256").update(text).digest("base64url");
+
+  function fakeSitePackages() {
+    const root = mkdtempSync(path.join(os.tmpdir(), "acc-integrity-"));
+    const sitePackages = path.join(root, "site-packages");
+    mkdirSync(path.join(sitePackages, "pkg", "__pycache__"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(sitePackages, "pkg-1.0.dist-info"));
+    writeFileSync(path.join(sitePackages, "pkg", "a.py"), "A = 1\n");
+    writeFileSync(path.join(sitePackages, "pkg", "b, c.py"), "B = 2\n");
+    writeFileSync(path.join(sitePackages, "pkg", "__pycache__", "a.pyc"), "x");
+    writeFileSync(path.join(sitePackages, "extra.pth"), "pkg\n");
+    writeFileSync(
+      path.join(sitePackages, "pkg-1.0.dist-info", "RECORD"),
+      [
+        `pkg/a.py,sha256=${record("A = 1\n")},6`,
+        `"pkg/b, c.py",sha256=${record("B = 2\n")},6`,
+        // Console script outside the tree, absent here: skipped.
+        `../../bin/pkg.exe,sha256=${record("exe")},3`,
+        "pkg-1.0.dist-info/RECORD,,",
+        "",
+      ].join("\n"),
+    );
+    return { root, sitePackages, cacheDir: path.join(root, "cache") };
+  }
+
+  test("parses quoted RECORD rows", () => {
+    expect(parseRecord('"a, b.py",sha256=xyz,3\nc.py,,\n')).toEqual([
+      { path: "a, b.py", sha256: "xyz" },
+      { path: "c.py", sha256: undefined },
+    ]);
+  });
+
+  test("passes a pristine tree and re-hashes only changed fingerprints", async () => {
+    const { root, sitePackages, cacheDir } = fakeSitePackages();
+    try {
+      const gate = createIntegrityGate({
+        sitePackages: [sitePackages],
+        cacheDir,
+      });
+      const first = await gate.check();
+      expect(first.ok).toBe(true);
+      expect(first.trees[0]).toMatchObject({ checked: 2, hashed: 2 });
+      const second = await gate.check();
+      expect(second.ok).toBe(true);
+      expect(second.trees[0].hashed).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("fails closed on a file that already differs from RECORD", async () => {
+    const { root, sitePackages, cacheDir } = fakeSitePackages();
+    try {
+      writeFileSync(path.join(sitePackages, "pkg", "a.py"), "A = 2022\n");
+      const result = await createIntegrityGate({
+        sitePackages: [sitePackages],
+        cacheDir,
+      }).check();
+      expect(result.ok).toBe(false);
+      expect(result.mismatches).toEqual([
+        expect.objectContaining({
+          file: path.join(sitePackages, "pkg", "a.py"),
+          reason: "hash",
+        }),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("catches overwrites, deletions and added files after a clean check", async () => {
+    const { root, sitePackages, cacheDir } = fakeSitePackages();
+    try {
+      const gate = createIntegrityGate({
+        sitePackages: [sitePackages],
+        cacheDir,
+      });
+      expect((await gate.check()).ok).toBe(true);
+      writeFileSync(path.join(sitePackages, "pkg", "a.py"), "A = 1 \n");
+      rmSync(path.join(sitePackages, "pkg", "b, c.py"));
+      writeFileSync(path.join(sitePackages, "pkg", "new.py"), "");
+      writeFileSync(path.join(sitePackages, "pkg", "__pycache__", "n.pyc"), "");
+      const result = await gate.check();
+      expect(result.ok).toBe(false);
+      expect(
+        result.mismatches.map((mismatch) => [
+          path.basename(mismatch.file),
+          mismatch.reason,
+        ]),
+      ).toEqual([
+        ["a.py", "hash"],
+        ["b, c.py", "missing"],
+        ["new.py", "added"],
+      ]);
+      // The added file stays a mismatch on later checks until removed.
+      expect((await gate.check()).ok).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("treats a missing user site as empty and flags files created there later", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "acc-integrity-user-"));
+    try {
+      const userSite = path.join(root, "Python314", "site-packages");
+      const gate = createIntegrityGate({
+        sitePackages: [userSite],
+        cacheDir: path.join(root, "cache"),
+      });
+      expect((await gate.check()).ok).toBe(true);
+      mkdirSync(path.join(userSite, "evil"), { recursive: true });
+      writeFileSync(path.join(userSite, "evil", "__init__.py"), "");
+      const result = await gate.check();
+      expect(result.ok).toBe(false);
+      expect(result.mismatches[0]?.reason).toBe("added");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("checks a Git base against its install, including writes through hard links", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "acc-integrity-git-"));
+    try {
+      const install = path.join(root, "install");
+      const base = path.join(root, "base");
+      mkdirSync(path.join(install, "bin"), { recursive: true });
+      writeFileSync(path.join(install, "bin", "bash.exe"), "bash");
+      writeFileSync(path.join(install, "etc.conf"), "conf");
+      cpSync(install, base, { recursive: true });
+      const gate = createIntegrityGate({
+        gitBase: base,
+        gitInstall: install,
+        cacheDir: path.join(root, "cache"),
+      });
+      expect((await gate.check()).ok).toBe(true);
+      const runCopy = path.join(root, "run-git.conf");
+      linkSync(path.join(base, "etc.conf"), runCopy);
+      writeFileSync(runCopy, "changed by an agent");
+      const result = await gate.check();
+      expect(result.ok).toBe(false);
+      expect(result.mismatches[0]).toMatchObject({
+        file: path.join(base, "etc.conf"),
+        reason: "hash",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses to build a Git base manifest when the base already differs", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "acc-integrity-git-"));
+    try {
+      const install = path.join(root, "install");
+      const base = path.join(root, "base");
+      mkdirSync(install);
+      mkdirSync(base);
+      writeFileSync(path.join(install, "a"), "1");
+      writeFileSync(path.join(base, "a"), "2");
+      await expect(
+        createIntegrityGate({
+          gitBase: base,
+          gitInstall: install,
+          cacheDir: path.join(root, "cache"),
+        }).check(),
+      ).rejects.toThrow(/differs from/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
