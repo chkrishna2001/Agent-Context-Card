@@ -61,14 +61,18 @@ export interface WorkspaceEscapeAudit {
   writeEscapes: number;
   valid: boolean;
 }
+export interface WorkspaceEscapeOptions {
+  workspace: string;
+  runRoot?: string;
+  tempDirs?: string[];
+  posixTmp?: string;
+  home?: string;
+  allow?: string[];
+}
 export function auditWorkspaceEscapes(
   toolCalls: SessionToolCall[],
-  options: {
-    workspace: string;
-    runRoot?: string;
-    tempDirs?: string[];
-    posixTmp?: string;
-    home?: string;
-    allow?: string[];
-  },
+  options: WorkspaceEscapeOptions,
 ): WorkspaceEscapeAudit;
+export function createLiveEscapeMonitor(options: WorkspaceEscapeOptions): {
+  observe(line: string): WorkspaceEscape | undefined;
+};

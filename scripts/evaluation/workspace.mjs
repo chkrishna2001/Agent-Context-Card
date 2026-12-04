@@ -14,7 +14,16 @@
 // re-graded from its files; run.mjs's `--remove-workspace` (or config
 // `removeWorkspace: true`) deletes the root once the patch, validation and
 // snapshots have been captured. The report records the path either way.
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import {
+  access,
+  cp,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WORKSPACE_ROOT_PREFIX } from "./metrics.mjs";
@@ -53,6 +62,57 @@ export async function createIsolatedWorkspace({
   const scratch = path.join(root, "tmp");
   await mkdir(scratch);
   return { root, workspace: path.join(root, "repo"), scratch, tmpRoot: base };
+}
+
+// Git Bash's `/tmp` is not per process. MSYS keeps its mount table in
+// shared memory keyed by the msys-2.0.dll path; the first msys process
+// started in the login session resolves `/tmp` (fstab `usertemp`) from its
+// own TEMP, and every later bash from the same installation reuses it,
+// whatever TEMP it was started with. Every run's `/tmp` was therefore the
+// user's %TEMP%, which holds all run roots: on 2026-11-30 an agent's
+// `rm -rf /tmp/*` emptied it mid-campaign. A private Git copy per run gets
+// its own mount table, so its `/tmp` resolves to the run's TEMP (`tmp/`).
+// The copy is hard links into a user-owned base copy of Git (hard links into
+// Program Files are refused), about 7,400 links and 1-2 s per run.
+
+async function linkTree(source, destination) {
+  await mkdir(destination, { recursive: true });
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = path.join(source, entry.name);
+    const to = path.join(destination, entry.name);
+    if (entry.isDirectory()) await linkTree(from, to);
+    else if (entry.isFile()) await link(from, to);
+  }
+}
+
+/** Default Git for Windows install whose bash Pi would otherwise use. */
+export function defaultGitInstall() {
+  return path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git");
+}
+
+/** Copies `install` to `base` unless `base` already holds a Git Bash. */
+export async function ensureGitBase({ base, install = defaultGitInstall() }) {
+  try {
+    await access(path.join(base, "bin", "bash.exe"));
+  } catch {
+    await cp(install, base, { recursive: true });
+  }
+}
+
+/**
+ * Creates `<root>/git`, a hard-linked copy of `base` (created from `install`
+ * on first use), and returns its bash.exe. `base` must be on the same volume
+ * as `root`.
+ */
+export async function createIsolatedShell({
+  root,
+  base,
+  install = defaultGitInstall(),
+}) {
+  await ensureGitBase({ base, install });
+  const copy = path.join(root, "git");
+  await linkTree(base, copy);
+  return path.join(copy, "bin", "bash.exe");
 }
 
 /** Deletes a run root created by createIsolatedWorkspace. */

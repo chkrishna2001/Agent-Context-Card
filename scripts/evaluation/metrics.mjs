@@ -957,6 +957,42 @@ export function auditWorkspaceEscapes(toolCalls, options = {}) {
   };
 }
 
+/**
+ * Live form of auditWorkspaceEscapes for the streamed Pi JSON trace: feed it
+ * stdout lines; it returns the first write escape of a `tool_execution_start`
+ * event (the same classifier, applied as each tool call starts) and
+ * undefined otherwise. run.mjs kills the run on the first hit. Pi emits the
+ * event as the tool starts, so a fast write (cp) may already have happened:
+ * this bounds the damage to one call, and the integrity gate catches what
+ * got through. Options as for auditWorkspaceEscapes.
+ */
+export function createLiveEscapeMonitor(options) {
+  return {
+    observe(line) {
+      if (!line.includes('"tool_execution_start"')) return undefined;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return undefined;
+      }
+      if (event?.type !== "tool_execution_start") return undefined;
+      const audit = auditWorkspaceEscapes(
+        [
+          {
+            id: event.toolCallId,
+            name: String(event.toolName ?? ""),
+            arguments:
+              event.args && typeof event.args === "object" ? event.args : {},
+          },
+        ],
+        options,
+      );
+      return audit.escapes.find((escape) => escape.write);
+    },
+  };
+}
+
 function auditCommand(command, workspace, resolve, record) {
   const { shell, bodies } = splitHeredocs(command);
   // Pi runs every bash call in the session cwd, so each call starts in the

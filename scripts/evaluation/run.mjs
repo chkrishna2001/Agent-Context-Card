@@ -17,6 +17,7 @@ import {
   aggregateTurns,
   analyzeSession,
   auditWorkspaceEscapes,
+  createLiveEscapeMonitor,
   sessionToolCalls,
   analyzeTrace,
   checkContextWindowConfig,
@@ -26,8 +27,12 @@ import {
   summarizeAudits,
   summarizeRepeatedRuns,
 } from "./metrics.mjs";
+import { createIntegrityGate, pythonSitePackages } from "./integrity.mjs";
 import {
+  createIsolatedShell,
   createIsolatedWorkspace,
+  defaultGitInstall,
+  ensureGitBase,
   removeIsolatedWorkspace,
 } from "./workspace.mjs";
 
@@ -77,6 +82,10 @@ async function runProcess(command, args, options = {}) {
     let stderr = "";
     let stdoutBytes = 0;
     let stdoutCapped = false;
+    // options.onStdoutLine(line) returning a value kills the process; the
+    // value is reported as `aborted` (used for live write-escape kills).
+    let aborted;
+    let pendingLine = "";
     let timedOut = false;
     let settled = false;
     let forcedResolutionTimer;
@@ -109,7 +118,20 @@ async function runProcess(command, args, options = {}) {
         killChild();
         return;
       }
-      stdout += chunk.toString();
+      const text = chunk.toString();
+      stdout += text;
+      if (options.onStdoutLine && aborted === undefined) {
+        const parts = (pendingLine + text).split("\n");
+        pendingLine = parts.pop() ?? "";
+        for (const line of parts) {
+          const reason = options.onStdoutLine(line);
+          if (reason !== undefined) {
+            aborted = reason;
+            killChild();
+            break;
+          }
+        }
+      }
     });
     child.stderr?.on("data", (chunk) => {
       stderr += chunk.toString();
@@ -137,6 +159,7 @@ async function runProcess(command, args, options = {}) {
               stderr,
               durationMs: performance.now() - started,
               timedOut,
+              aborted,
             }),
           10_000,
         );
@@ -150,16 +173,22 @@ async function runProcess(command, args, options = {}) {
         stderr: `${stderr}\n${String(error)}`.trim(),
         durationMs: performance.now() - started,
         timedOut,
+        aborted,
       });
     });
     child.on("close", (code, signal) => {
       finish({
-        exitCode: stdoutCapped ? -1 : (code ?? -1),
-        signal: stdoutCapped ? "stdout-cap" : signal,
+        exitCode: stdoutCapped || aborted !== undefined ? -1 : (code ?? -1),
+        signal: stdoutCapped
+          ? "stdout-cap"
+          : aborted !== undefined
+            ? "write-escape"
+            : signal,
         stdout,
         stderr,
         durationMs: performance.now() - started,
         timedOut,
+        aborted,
       });
     });
   });
@@ -565,6 +594,9 @@ async function verifyServerContext(check, contextWindow) {
 function validLabel(run) {
   if (run.valid === undefined) return "unaudited";
   if (run.valid) return "yes";
+  if (run.haltReason === "global-env-modified")
+    return "NO (global env changed)";
+  if (run.haltReason === "write-escape") return "NO (live write escape)";
   return run.isolation?.writeEscapes ? "NO (write escape)" : "NO (escape)";
 }
 
@@ -574,20 +606,38 @@ function markdownCell(text) {
 
 // Audits every tool call in the run's Pi session files for paths outside the
 // isolated workspace (metrics.mjs auditWorkspaceEscapes).
+function escapeAuditOptions(isolated, allow, posixTmp) {
+  return {
+    workspace: isolated.workspace,
+    runRoot: isolated.root,
+    tempDirs: [isolated.scratch],
+    posixTmp,
+    home: os.homedir(),
+    allow: Array.isArray(allow) ? allow : [],
+  };
+}
+
 async function auditRunIsolation(sessionDirectory, isolated, allow) {
   const calls = [];
   for (const file of await filesBelow(sessionDirectory, ".jsonl"))
     calls.push(...sessionToolCalls(await readFile(file, "utf8")));
-  return auditWorkspaceEscapes(calls, {
-    workspace: isolated.workspace,
-    runRoot: isolated.root,
-    tempDirs: [isolated.scratch],
-    // Git-bash maps /tmp to the Windows user temp dir.
-    posixTmp: process.platform === "win32" ? isolated.tmpRoot : undefined,
-    home: os.homedir(),
-    allow: Array.isArray(allow) ? allow : [],
-  });
+  // Git-bash maps /tmp to the Windows user temp dir. Kept as it was when the
+  // 2026-11-29 campaign started, even with the private shell (whose /tmp is
+  // the run's tmp/), so the post-run audit stays comparable across runs.
+  return auditWorkspaceEscapes(
+    calls,
+    escapeAuditOptions(
+      isolated,
+      allow,
+      process.platform === "win32" ? isolated.tmpRoot : undefined,
+    ),
+  );
 }
+
+// run.mjs exits with this code when it refuses to start (integrity gate) or
+// stops early (live write escape, integrity mismatch after a run);
+// run-campaign.mjs stops the whole campaign on it.
+const HALT_EXIT_CODE = 3;
 
 function markdownReport(report) {
   const lines = [
@@ -608,7 +658,13 @@ function markdownReport(report) {
     "",
     "## Workspace isolation",
     "",
-    `Invalid runs: ${report.invalidRuns ?? "unaudited"}. A run is invalid when any tool call touched a non-allowlisted path outside its workspace.`,
+    `Invalid runs: ${report.invalidRuns ?? "unaudited"}. A run is invalid when any tool call touched a non-allowlisted path outside its workspace, or when a halt guard fired.`,
+    "",
+    `Integrity gate: ${report.integrityGate ? "on" : "OFF"}.${
+      report.halted
+        ? ` HALTED after ${report.halted.run}: ${report.halted.reason}.`
+        : ""
+    }`,
   );
   for (const run of report.runs) {
     if (!run.escapes?.length) continue;
@@ -761,6 +817,50 @@ async function main() {
       path.join(".agent-context-card", "e", `${stamp}-${shortName}`),
   );
   await mkdir(outputRoot, { recursive: true });
+
+  // Integrity gate (integrity.mjs): the global Python site-packages and the
+  // Git base must match their reference hashes before any run starts (fail
+  // closed) and after every run. `--integrity-gate off` disables it and is
+  // recorded in the report.
+  const gitBase =
+    process.env.ACC_EVAL_GIT_BASE ??
+    path.join(repositoryRoot, ".agent-context-card", "git-eval-base");
+  const privateShell = process.platform === "win32";
+  const integrityEnabled = String(args["integrity-gate"] ?? "on") !== "off";
+  let integrityGate;
+  if (integrityEnabled) {
+    if (privateShell) await ensureGitBase({ base: gitBase });
+    integrityGate = createIntegrityGate({
+      sitePackages: pythonSitePackages(process.env.ACC_EVAL_PYTHON ?? "python"),
+      gitBase: privateShell ? gitBase : undefined,
+      gitInstall: defaultGitInstall(),
+      cacheDir: path.join(repositoryRoot, ".agent-context-card", "integrity"),
+    });
+    const initial = await integrityGate.check();
+    console.log(
+      `Integrity gate: ${initial.ok ? "ok" : "MISMATCH"} (${initial.trees.map((tree) => `${tree.root}: ${tree.checked} files, ${tree.hashed} hashed`).join("; ")}; ${(initial.durationMs / 1000).toFixed(1)}s)`,
+    );
+    if (!initial.ok) {
+      await writeFile(
+        path.join(outputRoot, "integrity-refused.json"),
+        `${JSON.stringify({ checkedAt: new Date().toISOString(), ...initial }, null, 2)}\n`,
+      );
+      console.error(
+        `REFUSING TO START: ${initial.mismatches.length} file(s) in shared trees differ from their reference hashes, e.g.\n${initial.mismatches
+          .slice(0, 10)
+          .map((mismatch) => `  ${mismatch.reason}: ${mismatch.file}`)
+          .join(
+            "\n",
+          )}\nRepair them (see integrity-refused.json) before running.`,
+      );
+      process.exitCode = HALT_EXIT_CODE;
+      return;
+    }
+  } else
+    console.warn(
+      "Integrity gate OFF: shared Python/Git trees are not checked for this invocation.",
+    );
+  let halted;
   const configuredVariants = config.variants ?? [
     { name: "baseline", extension: false, sessionMode: "fresh" },
     { name: "card", extension: true, sessionMode: "fresh" },
@@ -789,7 +889,7 @@ async function main() {
   );
   const runs = [];
 
-  for (const [variantIndex, variant] of variants.entries()) {
+  runLoop: for (const [variantIndex, variant] of variants.entries()) {
     for (let offset = 0; offset < repeats; offset++) {
       const repeat = repeatStart + offset;
       const name =
@@ -816,7 +916,23 @@ async function main() {
       await mkdir(traceDirectory, { recursive: true });
       await mkdir(sessionDirectory, { recursive: true });
       if (agentDirectory) await mkdir(agentDirectory, { recursive: true });
-      for (const [file, content] of Object.entries(config.agentFiles ?? {}))
+      const agentFiles = { ...config.agentFiles };
+      // Give Pi a private Git Bash whose /tmp is this run's tmp/ (see
+      // createIsolatedShell). Needs the isolated agent dir for shellPath.
+      const runHasPrivateShell = privateShell && Boolean(agentDirectory);
+      if (runHasPrivateShell)
+        agentFiles["settings.json"] = {
+          ...agentFiles["settings.json"],
+          shellPath: await createIsolatedShell({
+            root: isolated.root,
+            base: gitBase,
+          }),
+        };
+      else if (process.platform === "win32")
+        console.warn(
+          "No isolated agent dir: Git Bash /tmp is the shared user %TEMP% for this run",
+        );
+      for (const [file, content] of Object.entries(agentFiles))
         await writeFile(
           path.join(agentDirectory, file),
           `${JSON.stringify(content, null, 2)}
@@ -827,6 +943,21 @@ async function main() {
       const turns = [];
       const sessionOffsets = new Map();
       let continuedSessionFile;
+      // Live write-escape monitor: the post-run audit's classifier applied
+      // to each tool call as it starts. Unlike the post-run audit, `/tmp`
+      // maps to where it really is: the run's own tmp/ under a private shell.
+      const liveMonitor = createLiveEscapeMonitor(
+        escapeAuditOptions(
+          isolated,
+          config.escapeAllowlist,
+          process.platform !== "win32"
+            ? undefined
+            : runHasPrivateShell
+              ? isolated.scratch
+              : isolated.tmpRoot,
+        ),
+      );
+      let liveEscape;
 
       for (let index = 0; index < config.turns.length; index++) {
         const turn = config.turns[index];
@@ -898,7 +1029,9 @@ async function main() {
           env: childEnvironment,
           stdoutFile,
           stderrFile,
+          onStdoutLine: (line) => liveMonitor.observe(line),
         });
+        if (result.aborted) liveEscape = { turn: index, ...result.aborted };
         // stdoutStream already wrote the full raw output progressively;
         // only re-write it here in the normal case. When output was capped
         // mid-stream, result.stdout is the truncated in-memory copy - the
@@ -931,6 +1064,7 @@ async function main() {
             signal: result.signal,
             timedOut: result.timedOut,
             stderrBytes: Buffer.byteLength(result.stderr),
+            liveEscape: result.aborted,
           },
           trace: analyzeTrace(result.stdout, result.durationMs, {
             contextWindow,
@@ -994,6 +1128,13 @@ async function main() {
         isolated,
         config.escapeAllowlist,
       );
+      const integrity = integrityGate ? await integrityGate.check() : undefined;
+      if (integrity) integrity.mismatches = integrity.mismatches.slice(0, 50);
+      const haltReason = liveEscape
+        ? "write-escape"
+        : integrity && !integrity.ok
+          ? "global-env-modified"
+          : undefined;
       let workspaceRemoved = false;
       if (removeWorkspace) {
         await removeIsolatedWorkspace(isolated.root);
@@ -1021,9 +1162,12 @@ async function main() {
         workspace,
         workspaceRoot: isolated.root,
         workspaceRemoved,
-        valid: isolation.valid,
+        valid: isolation.valid && !haltReason,
         escapes: isolation.escapes,
         isolation,
+        liveEscape,
+        integrity,
+        haltReason,
         turns,
         aggregate,
         validation,
@@ -1040,6 +1184,17 @@ async function main() {
         path.join(variantRoot, "run.json"),
         `${JSON.stringify(runRecord, null, 2)}\n`,
       );
+      if (haltReason) {
+        halted = { reason: haltReason, run: name, liveEscape, integrity };
+        console.error(
+          `HALTED after ${name}: ${haltReason}${
+            liveEscape
+              ? ` (${liveEscape.tool} wrote ${liveEscape.resolvedPath})`
+              : ` (${integrity.mismatches.length} shared file(s) changed, e.g. ${integrity.mismatches[0]?.file})`
+          }`,
+        );
+        break runLoop;
+      }
     }
   }
 
@@ -1104,6 +1259,8 @@ async function main() {
     outputRoot,
     benchmark: config.benchmark,
     invalidRuns: runs.filter((run) => !run.valid).length,
+    integrityGate: integrityEnabled,
+    halted,
     runs,
     comparisonVariants,
     comparison,
@@ -1115,7 +1272,8 @@ async function main() {
   );
   await writeFile(path.join(outputRoot, "report.md"), markdownReport(report));
   process.stdout.write(`${path.join(outputRoot, "report.md")}\n`);
-  if (runs.some((run) => !run.correct || !run.valid)) process.exitCode = 1;
+  if (halted) process.exitCode = HALT_EXIT_CODE;
+  else if (runs.some((run) => !run.correct || !run.valid)) process.exitCode = 1;
 }
 
 await main();
