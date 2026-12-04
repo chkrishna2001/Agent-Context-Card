@@ -1,6 +1,6 @@
 # Project state
 
-Last updated 2026-12-01 by eval-output disk cleanup.
+Last updated 2026-12-04 by passive card SWE-bench n=3 rerun.
 
 ## Purpose & shape
 
@@ -20,40 +20,39 @@ Full narrative: `AGENTS.md`, `docs/design-and-evaluation.md`.
 - Comparison arms: `scripts/evaluation/arms/openclaw-pruning.ts` reimplements OpenClaw's documented client-side tool-result pruning (`openclaw` mode) plus a pure keep-last-3-assistant-turns rule (`age-only`); variants select it with `extensionPath`. Config `evaluation/configs/pi-ten-turn-retention-policies.json`: baseline / openclaw / age-only / card on kimi at a declared 16K window.
 - `--context-card-steering off`: passive, projection-only card (no tool, nudges, forced tool_choice or blocks); default `on` keeps the steering. Variants select it with `extensionFlags`.
 - Eval runs work in a fresh temp workspace outside the repo (`scripts/evaluation/workspace.mjs`); each run is audited for tool calls touching paths outside it and marked `valid: false` if so (`metrics.mjs`), counted in campaign summaries.
+- Eval runs get a private Git Bash (own `/tmp`); an integrity gate (`scripts/evaluation/integrity.mjs`) checks global site-packages against pip RECORD hashes and the shared Git base before/after every run, refuses to start or halts on mismatch; a live escape check kills a run on its first write outside its root.
 - Measured: lower raw input, tool calls and errors across several models (see AGENTS.md).
+- Measured (2026-12-04, `docs/notes/passive-card-rerun-results-2026-12-04.md`): passive card vs baseline on GLM-4.7, 10 SWE-bench Verified instances x n=3. Resolved card 7/30, baseline 9/30: preregistered non-inferiority (card >= baseline - 2) passes exactly at the margin; provider input -27.3% total (paired median -39.2%, but +8.9% on the 10 both-valid pairs); router reported no caching.
 - Measured: effective cost higher than baseline on caching providers when turns run back to back (`docs/notes/prompt-cache-effect-2026-10-05.md`).
 
 ## In progress
 
-SWE-bench retention-policy comparison, n=1, 5 instances x 4 arms on `air/router-glm-4-7`
-(output `.agent-context-card/e/retention-swe-n1/`). All 20 runs finished and were graded,
-but the run is **contaminated and not claimable**: agents escaped their workspaces (see
-gotchas). Raw figures, for the record only: resolved baseline 3/5, card 1/5, age-only 1/5,
-openclaw 1/5; provider input baseline 15.03M, openclaw 11.93M, age-only 6.66M, card 6.08M.
-Must be rerun with isolated workspaces before any claim.
+Nothing. The earlier retention-policy n=1 (`e/retention-swe-n1/`) is contaminated by workspace
+escapes and not claimable; raw figures only (resolved baseline 3/5, card 1/5, age-only 1/5,
+openclaw 1/5).
 
 ## Remaining
 
-1. Finish the SWE-bench comparison, grade patches (`grade-swebench.mjs --wsl`), compare arms on resolution, provider input, cache-effective cost, compactions.
-2. The ten-turn 16K config is not informative: its largest request is ~4-4.6K tokens, so no arm is stressed. Kept for reference only.
-3. Cold-turn re-pricing: re-price existing reports treating every turn-first request as a cache miss for both arms (idle gaps longer than the cache TTL).
-4. Optional small-window gate on Kaggle (llama.cpp, not Ollama).
-5. Short write-up of findings.
+1. Tighten the quality claim: larger n or a second model family, since 7 vs 9 passes the margin with no slack.
+2. Isolate Python per run (venv or `PYTHONPATH` at the checkout): agents test against global site-packages instead of the checked-out code.
+3. Escape audit gaps: heredoc writes are unseen; `dir /b` misread as drive `B:`; post-run audit still maps `/tmp` to `%TEMP%`. Raise the stdout cap (52 MB thinking traces killed turns).
+4. The ten-turn 16K config is not informative: its largest request is ~4-4.6K tokens, so no arm is stressed. Kept for reference only.
+5. Cold-turn re-pricing: re-price existing reports treating every turn-first request as a cache miss for both arms (idle gaps longer than the cache TTL).
+6. Optional small-window gate on Kaggle (llama.cpp, not Ollama).
+7. Paper / write-up of findings (token savings solid; quality non-inferior at the margin on one model; cache cost a limitation).
 
 ## Last session
 
-Disk cleanup: `.agent-context-card/` was ~230 GB, almost all kept per-run `w/` workspace
-clones. Deleted 623 of 624 `w/` dirs under `e/`; the folder is now ~10.6 GB. One 2 KB file
-in pilot-25 matplotlib-24570 llama r1-3 `w/.gitignore` has an unreadable ACL and remains.
-No code changed. Previous session: merged the passive steering flag (`1a4f6ef`) and
-workspace isolation plus escape audit (`e3dcd78`), not yet exercised against a real provider.
+Passive card SWE-bench rerun (merged from `claude/passive-card-rerun-b2b5bc`): preregistration,
+private per-run Git Bash, integrity gate and live escape kill, and results note. Two runs had
+written into global site-packages (matplotlib `offsetbox.py`, sympy `core/power.py`); both
+packages were reinstalled from PyPI on 2026-12-04 and 13 exposed runs redone. 222 tests pass,
+tsc and eslint clean.
 
 ## Next task
 
-Clean rerun (own session): baseline vs passive card on `air/router-glm-4-7`, 10 SWE-bench
-instances x n=3, preregistered non-inferiority margin. Done when every run's escape audit is
-clean, all patches are graded, and a paired table (resolution, provider input, requests,
-duration) exists.
+Decide the paper's evidence plan: either a second model family on the same 10 instances x n=3
+(done when both arms are graded and the non-inferiority table exists), or start the write-up.
 
 ## Decisions & gotchas
 
@@ -72,3 +71,4 @@ duration) exists.
 - Workspace escapes (2026-11-29): run workspaces live under `.agent-context-card/e/` inside the repo, so agents `cd` upward and find siblings. Seen: baseline sphinx-8593 ran all its bash in age-only's concurrent workspace; openclaw sympy-15976 worked and edited in an old pilot-25 workspace (`git checkout` there), hence its empty patch; age-only xarray-4094 `git clone`d xarray into the repo root (`xarray/`, untracked). Audit every campaign for foreign paths before grading counts.
 - Disk: `run.mjs` clones each run's workspace with `git clone --no-hardlinks` from `git-cache/`, so every run holds a full `.git` (~300 MB for astropy/django/sympy), and workspaces are kept unless `--remove-workspace`. Pre-2026-11-29 campaigns grew `.agent-context-card/` to ~230 GB (pilot-25 alone 163 GB); their `w/` dirs were deleted 2026-12-01, so those runs can no longer be re-graded from files (reports, traces, predictions and grades remain). New runs keep workspaces in `%TEMP%\acc-w-*`; pass `--remove-workspace` on large campaigns.
 - `npm deprecate` was not run (vault `npmtoken` returned 403).
+- Agents in both arms mostly import global site-packages (e.g. matplotlib 3.11.1) rather than the 2022 checkout, and have overwritten files there; the integrity gate now catches this. Card django-13925 r2 resolved but hit a provider error, so its unresolved recovery run counts; with it the card would be 8/30.
